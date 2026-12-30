@@ -316,6 +316,7 @@ language pack, `409` download attempted offline, `503` model unavailable
 | `TINYASR_CACHE_DIR` | `~/.cache/tinyasr` | Verified `<sha256>.gz` pack cache (size + SHA-256 checked) and download API target; does not change TinyASR's own VAD download cache |
 | `TINYASR_VAD_PATH` | unset | Explicit Silero VAD file; otherwise `TINYASR_MODELS_DIR/silero_vad.onnx.gz`, else TinyASR's own default cache |
 | `TINYASR_MAX_LOADED_MODELS` | `2` | Maximum packs kept loaded (LRU) |
+| `TINYASR_THREADS` | `4` | TinyASR native inference threads per loaded pack (clamped 1–64); dual packs run their passes concurrently |
 | `TINYASR_TMP_DIR` | `~/.cache/tinyasr-tmp` | Temporary upload directory (deleted after each request) |
 | `TINYASR_OFFLINE` | `false` | `1`/`true`/`yes`/`on` forbids downloads (`POST .../download` returns `409` before the installed check) and network fetch; only local/cached packs work |
 
@@ -373,21 +374,32 @@ another language"**. The manual glossary UI and file are removed; existing
 ## Tests and verification
 
 Server tests are offline (fake model manager, no network, no live port
-required; 56 tests):
+required; 58 tests):
 
 ```sh
 ~/.local/share/tinyasr/venv/bin/python -m unittest \
   tests.test_dual_language tests.test_server tests.test_server_languages -v
 ```
 
-Dictation unit tests plus the loopback integration test (requires the shared
-server to be running; integration audio is an in-memory synthetic tone, not
-real speech; 150 tests total):
+Dictation unit tests (145 tests; no network, never contacts the live port
+18765):
 
 ```sh
 cd dictation
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 scripts/privacy_check.py
+```
+
+The 5 loopback integration tests are opt-in and skipped by default so
+synthetic tones never hit the owner's live service. Start an isolated
+`tinyasr-stt-server` on another loopback port (for example 18767) and point
+`TINYASR_INTEGRATION_URL` at it; integration audio is an in-memory synthetic
+tone, not real speech:
+
+```sh
+cd dictation
+TINYASR_INTEGRATION_URL=http://127.0.0.1:18767/v1 \
+  PYTHONPATH=src python3 -m unittest tests.test_integration_tinyasr -v
 ```
 
 Live service checks:
@@ -442,6 +454,15 @@ new stdlib `wave` fast path 2.6 ms with a peak of 2 threads (1 afterwards).
 The deployed server held 3 threads while serving the loopback integration
 suite, versus ~4776 threads observed under the old server's accumulating
 whole-buffer workload.
+
+Later on 2026-12-30, a separate isolated `127.0.0.1:18767` server (never the
+live port) transcribed a 78.1 s (2.50 MB) mixed `fa`+`en` synthetic
+`espeak-ng` WAV. The previous server (sequential `fa` + `en-fa` passes,
+TinyASR default 1 thread) took 4.95–5.68 s wall time; the new server
+(`TINYASR_THREADS=4`, independent passes run concurrently) took 2.38–2.42 s
+(2.1–2.4x faster) and returned byte-identical transcript text on every run.
+Real microphone speech was not benchmarked on the live service, so the
+relative speedup is the supported claim, not an exact live-audio latency.
 
 ### Visual QA screenshots
 

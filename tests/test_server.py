@@ -154,6 +154,7 @@ class ServerEndpointTests(unittest.TestCase):
         self.assertEqual(data["packs"], 38)
         self.assertEqual(data["loaded"], ["fa"])
         self.assertEqual(data["max_loaded_models"], server.MAX_LOADED_MODELS)
+        self.assertEqual(data["infer_threads"], server.INFER_THREADS)
         self.assertIs(data["offline"], server.OFFLINE)
         self.assertEqual(data["dual_language"], "fa-en")
         self.assertEqual(data["dual_packs"], ["fa", "en-fa"])

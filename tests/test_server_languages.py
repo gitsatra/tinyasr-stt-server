@@ -544,8 +544,8 @@ class ModelCacheTests(unittest.TestCase):
         seen = []
 
         class FakeModel:
-            def __init__(self, source, vad=None, offline=False):
-                seen.append((str(source), vad, offline))
+            def __init__(self, source, vad=None, offline=False, threads=1):
+                seen.append((str(source), vad, offline, threads))
                 self.languages = ("zz",)
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -559,7 +559,10 @@ class ModelCacheTests(unittest.TestCase):
             with mock.patch.object(server, "Model", FakeModel):
                 loaded = server.ModelManager()._load_model("zz-test")
             self.assertIsInstance(loaded, FakeModel)
-            self.assertEqual(seen, [(str(cached), None, server.OFFLINE)])
+            self.assertEqual(
+                seen,
+                [(str(cached), None, server.OFFLINE, server.INFER_THREADS)],
+            )
 
             # A corrupt cache file with the right size is skipped and the
             # verified fallback path is attempted instead.
@@ -567,15 +570,18 @@ class ModelCacheTests(unittest.TestCase):
             seen.clear()
 
             class OnlyFallback(FakeModel):
-                def __init__(self, source, vad=None, offline=False):
+                def __init__(self, source, vad=None, offline=False, threads=1):
                     if str(source) != "zz-test":
                         raise AssertionError(f"unverified cache was loaded: {source}")
-                    super().__init__(source, vad=vad, offline=offline)
+                    super().__init__(source, vad=vad, offline=offline, threads=threads)
 
             with mock.patch.object(server, "Model", OnlyFallback):
                 fallback = server.ModelManager()._load_model("zz-test")
             self.assertIsInstance(fallback, OnlyFallback)
-            self.assertEqual(seen, [("zz-test", None, server.OFFLINE)])
+            self.assertEqual(
+                seen,
+                [("zz-test", None, server.OFFLINE, server.INFER_THREADS)],
+            )
 
     # REQ-3 transcribe_mixed resolves base, English and extra packs through the manager
     def test_transcribe_mixed_pack_wiring(self):

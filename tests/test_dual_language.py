@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import wave
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -166,6 +168,55 @@ class FakeWord:
 
 
 class TranscribeFlowTests(unittest.TestCase):
+    def test_independent_packs_run_concurrently(self):
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        class SyncModel:
+            def __init__(self, result):
+                self.result = result
+
+            def transcribe(self, path, language=None):
+                barrier.wait()
+                return self.result
+
+        fa = SyncModel(FakeResult("", []))
+        en = SyncModel(FakeResult("", []))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = dl.DualTranscriber().transcribe(
+                "/nonexistent/audio.wav", fa_model=fa, enfa_model=en, work_dir=tmp
+            )
+        self.assertEqual(out["text"], "")
+        self.assertEqual(out["warnings"], [])
+
+    def test_same_model_instance_falls_back_to_sequential(self):
+        state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+
+        class SharedModel:
+            languages = ("fa", "en")
+
+            def transcribe(self, path, language=None):
+                with lock:
+                    state["active"] += 1
+                    state["max_active"] = max(state["max_active"], state["active"])
+                try:
+                    time.sleep(0.03)
+                    return FakeResult("", [])
+                finally:
+                    with lock:
+                        state["active"] -= 1
+
+        shared = SharedModel()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = dl.DualTranscriber().transcribe(
+                "/nonexistent/audio.wav",
+                fa_model=shared,
+                enfa_model=shared,
+                work_dir=tmp,
+            )
+        self.assertEqual(out["text"], "")
+        self.assertEqual(state["max_active"], 1)
+
     def test_transcribe_without_bilingual_pack_uses_fa_baseline(self):
         fa = FakeModel(FakeResult("سلام دنیا", [FakeWord("سلام", 0.1, 0.4), FakeWord("دنیا", 0.5, 0.9)]))
         with tempfile.TemporaryDirectory() as tmp:

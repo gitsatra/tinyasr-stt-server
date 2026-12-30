@@ -5,15 +5,20 @@ synthetic sine tone generated in memory.  This test proves the real service
 accepts our multipart request (file + model + language + mix_english), accepts
 the partial phase header, lists the 38 language packs, and returns valid JSON
 text.  No audio is sent off the machine and nothing is written to disk.
+
+The test is opt-in so the default suite never sends synthetic tones to the
+owner's live service on port 18765: set TINYASR_INTEGRATION_URL to an isolated
+loopback server (for example http://127.0.0.1:18767/v1) to run it.
 """
 
 import math
+import os
 import struct
 import unittest
 
 from persian_dictation.client import TranscriptionClient
 
-BASE_URL = "http://127.0.0.1:18765/v1"
+BASE_URL = os.environ.get("TINYASR_INTEGRATION_URL", "").strip().rstrip("/")
 
 
 def tone_pcm(seconds=1.0, freq=440.0, rate=16000, amplitude=0.4):
@@ -24,6 +29,10 @@ def tone_pcm(seconds=1.0, freq=440.0, rate=16000, amplitude=0.4):
     )
 
 
+@unittest.skipUnless(
+    BASE_URL,
+    "set TINYASR_INTEGRATION_URL to an isolated loopback TinyASR server to run",
+)
 class TinyAsrIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.client = TranscriptionClient(

@@ -232,15 +232,16 @@ service URLs, no external HTTP libraries, and a clean config directory.
 
 ## Tests
 
-Run from `dictation/` with the shared TinyASR service active on
-`127.0.0.1:18765`:
+Run from `dictation/` (145 unit tests; offline, does not contact the live
+service on `127.0.0.1:18765`):
 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 scripts/privacy_check.py
 ```
 
-The suite has 150 tests: 145 unit tests plus 5 loopback integration tests.
+The suite has 145 unit tests plus 5 opt-in loopback integration tests (150
+total when the integration server is enabled).
 Unit tests cover config defaults/atomic persistence/HUD opt-in and chunk
 clamps, client request fields/phase-session-sequence headers/`Skipped`/error
 mapping/loopback guard, controller committed-offset streaming/overlap
@@ -249,11 +250,13 @@ helpers, daemon shortcut/settings wiring/HUD-default-off app hold, installer
 shortcut append/remove/backup/conflict + autostart + legacy extension cleanup,
 CLI, settings helpers and 38-pack UI copy, tray labels/state/animation helper,
 HUD focus-safety/labels, keyboard parsing, and wave/inserter utilities.
-- `test_integration_tinyasr.py` talks to the real loopback service with an
-  in-memory synthetic tone (not real speech): checks `/health`, 38-pack
-  catalog via the client, mixed `fa+en` final/partial requests, and native
-  `fa` with `mix_english=0`. It asserts request/response plumbing only, not
-  transcription accuracy.
+- `test_integration_tinyasr.py` is skipped unless `TINYASR_INTEGRATION_URL`
+  points at an isolated loopback server (never the live `:18765` service), so
+  running the default suite sends no synthetic audio to the owner's service.
+  With an isolated server it uses an in-memory synthetic tone (not real
+  speech) and checks `/health`, 38-pack catalog via the client, mixed `fa+en`
+  final/partial requests, and native `fa` with `mix_english=0`; it asserts
+  request/response plumbing only, not transcription accuracy.
 - Streaming/payload measurements and the isolated WAV-decode comparison are
   recorded in `../README.md` under **Streaming benchmark (synthetic audio)**.
 - No test injects live keyboard/mouse input, reads real `/dev/input` to

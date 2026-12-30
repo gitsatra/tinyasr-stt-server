@@ -59,6 +59,7 @@ MODEL_CACHE_DIR = Path(
 HOST = os.environ.get("TINYASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TINYASR_PORT", "18765"))
 MAX_LOADED_MODELS = max(1, int(os.environ.get("TINYASR_MAX_LOADED_MODELS", "2")))
+INFER_THREADS = max(1, min(64, int(os.environ.get("TINYASR_THREADS", "4"))))
 OFFLINE = os.environ.get("TINYASR_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
 MODEL_ALIASES = {"", "tinyasr", "default", "auto", "whisper-1"}
 AUTO_LANGUAGE = {"", "auto", "detect"}
@@ -391,7 +392,7 @@ class ModelManager:
             seen.add(marker)
             started = time.time()
             try:
-                loaded = Model(source, vad=vad_file, offline=OFFLINE)
+                loaded = Model(source, vad=vad_file, offline=OFFLINE, threads=INFER_THREADS)
             except Exception as exc:  # corrupt local file, failed download, unreadable audio, ...
                 last_error = exc
                 sys.stderr.write(
@@ -401,7 +402,8 @@ class ModelManager:
                 continue
             sys.stderr.write(
                 f"[tinyasr] loaded pack={pack_id} source={source} vad={vad_file} "
-                f"languages={','.join(loaded.languages)} in {time.time() - started:.2f}s\n"
+                f"languages={','.join(loaded.languages)} threads={INFER_THREADS} "
+                f"in {time.time() - started:.2f}s\n"
             )
             sys.stderr.flush()
             return loaded
@@ -795,6 +797,7 @@ def health() -> dict[str, Any]:
         "loaded": manager.loaded(),
         "packs": len(PACK_IDS),
         "max_loaded_models": MAX_LOADED_MODELS,
+        "infer_threads": INFER_THREADS,
         "offline": OFFLINE,
         "dual_language": "fa-en",
         "dual_packs": ["fa", "en-fa"],

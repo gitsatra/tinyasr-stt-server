@@ -4,8 +4,8 @@ This module combines two TinyASR packs on the same audio:
 
 * the Persian ``fa`` pack (specialist Persian model, used as baseline and as
   a fallback for segments the bilingual pack omits);
-* the bilingual ``en-fa`` pack restricted to ``fa`` for timestamp-aligned
-  Persian baseline words, and restricted to ``en`` for English.
+* the bilingual ``en-fa`` pack restricted to ``en`` for English words, gap
+  fills and crop candidates.
 
 It uses no user-maintained glossary or manual term list: English detection is
 acoustic (the English pack running with ``language=['en']``). Built-in
@@ -17,10 +17,10 @@ English (for example ``en-ru-uk``), with optional extra-language passes.
 
 Algorithm (all local, audio never leaves the machine):
 
-1. Three full-audio passes: ``fa``; ``en-fa`` restricted to ``fa``; ``en-fa``
-   restricted to ``en``.  The ``en-fa`` Persian pass supplies the baseline
-   text/timestamps when it is non-empty (its timestamps align with the
-   ``en-fa`` English pass); otherwise the ``fa`` pass is the baseline.
+1. Two full-audio passes: the base pack (``fa``) and the bilingual pack
+   restricted to ``en`` (``en-fa``).  When they are distinct model instances
+   the passes run concurrently; the ``fa`` pass supplies the baseline
+   text/timestamps and the English pass fills gaps and refines candidates.
 2. Gaps between baseline words (>= 0.45 s) are checked against the full-audio
    English pass; a multi-word or substantial English phrase found entirely in
    the gap is inserted there.  If no English phrase is found, words from the
@@ -38,6 +38,7 @@ Algorithm (all local, audio never leaves the machine):
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import re
 import time
@@ -471,25 +472,60 @@ class DualTranscriber:
         # Base pass: the specialist model for the requested base language.
         base_lang = self.base_language
         base_languages = getattr(fa_model, "languages", None)
-        if base_lang and base_lang != "fa" and base_languages and base_lang in base_languages:
-            base_result = fa_model.transcribe(path, language=[base_lang])
+        base_language_arg = (
+            [base_lang]
+            if base_lang and base_lang != "fa" and base_languages and base_lang in base_languages
+            else None
+        )
+        enfa_available = enfa_model is not None and base_lang != "en"
+
+        def _base_pass() -> Any:
+            return fa_model.transcribe(path, language=base_language_arg)
+
+        def _en_pass() -> list[DualWord]:
+            result = enfa_model.transcribe(path, language=["en"])
+            return _as_dual_words(result, "base:en")
+
+        en_words: list[DualWord] = []
+        enfa_ok = enfa_model is not None
+        enfa_exc: Exception | None = None
+        # The two packs are independent model instances; TinyASR releases the
+        # GIL during native inference, so running them together cuts long-audio
+        # latency nearly in half.  Never run the same instance concurrently.
+        if enfa_available and enfa_model is not fa_model:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="tinyasr-dual"
+            ) as pool:
+                base_future = pool.submit(_base_pass)
+                en_future = pool.submit(_en_pass)
+                try:
+                    base_result = base_future.result()
+                except BaseException:
+                    try:
+                        en_future.result()
+                    except BaseException:
+                        pass
+                    raise
+                try:
+                    en_words = en_future.result()
+                except Exception as exc:  # noqa: BLE001 - fall back to base pack
+                    enfa_exc = exc
         else:
-            base_result = fa_model.transcribe(path, language=None)
+            base_result = _base_pass()
+            if enfa_available:
+                try:
+                    en_words = _en_pass()
+                except Exception as exc:  # noqa: BLE001 - fall back to base pack
+                    enfa_exc = exc
+        if enfa_exc is not None:
+            warnings.append(f"{self.en_pack} pass failed: {enfa_exc!r}")
+            enfa_ok = False
+            en_words = []
         base_source = (
             "fa" if self.base_pack == "fa" and base_lang == "fa"
             else f"{self.base_pack}:{base_lang}"
         )
         fa_words = _as_dual_words(base_result, base_source)
-        en_words: list[DualWord] = []
-        enfa_ok = enfa_model is not None
-        if enfa_model is not None and base_lang != "en":
-            try:
-                enfa_en_result = enfa_model.transcribe(path, language=["en"])
-                en_words = _as_dual_words(enfa_en_result, "base:en")
-            except Exception as exc:  # noqa: BLE001 - fall back to fa pack only
-                warnings.append(f"{self.en_pack} pass failed: {exc!r}")
-                enfa_ok = False
-                en_words = []
         extra_words: list[DualWord] = []
         for extra_lang, extra_model in extra_models or []:
             if not extra_lang or extra_lang == base_lang or extra_lang == "en":

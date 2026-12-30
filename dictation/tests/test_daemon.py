@@ -385,7 +385,8 @@ class DaemonHandlerTests(unittest.TestCase):
             store = mock.Mock()
             store.load_config.return_value = dict(cfg)
             d.store = store
-            with mock.patch.object(daemon, "acquire_lock", return_value=9), \
+            lock_fd = os.open(os.devnull, os.O_RDONLY)
+            with mock.patch.object(daemon, "acquire_lock", return_value=lock_fd), \
                     mock.patch.object(daemon, "TranscriptionClient"), \
                     mock.patch.object(daemon, "Inserter"), \
                     mock.patch.object(daemon, "DictationController"), \
@@ -401,19 +402,27 @@ class DaemonHandlerTests(unittest.TestCase):
                 d.activate()
             return d, hud_cls, rtl
 
-        d, hud_cls, rtl = run(False)
-        self.assertIsNone(d.hud)
-        hud_cls.assert_not_called()
-        rtl.assert_not_called()
-        # HUD off means no Gtk window; the app hold keeps tray/socket alive.
-        self.assertTrue(d._app_held)
-        d.app.hold.assert_called_once()
-        d._shutdown()
-        d.app.release.assert_called_once()
-        d, hud_cls, rtl = run(True)
-        self.assertIsNotNone(d.hud)
-        hud_cls.assert_called_once()
-        rtl.assert_called_once()
+        # Isolate the runtime paths so _shutdown never unlinks a live daemon socket.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "PERSIAN_DICTATION_SOCKET": str(Path(tmp) / "daemon.sock"),
+                "PERSIAN_DICTATION_STATE": str(Path(tmp) / "state.json"),
+            }
+            with mock.patch.dict(os.environ, env):
+                d, hud_cls, rtl = run(False)
+                self.assertIsNone(d.hud)
+                hud_cls.assert_not_called()
+                rtl.assert_not_called()
+                # HUD off means no Gtk window; the app hold keeps tray/socket alive.
+                self.assertTrue(d._app_held)
+                d.app.hold.assert_called_once()
+                d._shutdown()
+                d.app.release.assert_called_once()
+                d, hud_cls, rtl = run(True)
+                self.assertIsNotNone(d.hud)
+                hud_cls.assert_called_once()
+                rtl.assert_called_once()
+                d._shutdown()
 
 
 if __name__ == "__main__":
