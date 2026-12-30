@@ -35,11 +35,13 @@ application.
   button; no GNOME Shell extension is installed. While listening, the tray
   icon animates four red recording frames (350 ms each).
 - **Incremental streaming for long dictations**: partial requests send only
-  uncommitted audio in bounded chunks (default `partial_chunk_sec=2.0`, plus
-  `partial_overlap_sec=0.2` only across a cut that was not on a quiet frame),
-  and the final request sends only the unprocessed tail — committed audio is
-  never re-sent. Stale partials are skipped by the server. Tray-only default
-  means no extra window steals space or focus.
+  uncommitted audio in bounded chunks (default `partial_chunk_sec=2.0` with
+  `partial_interval_sec=0.8` and `partial_overlap_sec=0.6` across a cut that
+  was not on a quiet frame, driven by a 60 ms UI tick), and the final request
+  sends only the unprocessed tail — committed audio is never re-sent. Stale
+  partials are skipped by the server, and dictation-session chunks bypass the
+  server's Orca prefix cache. Tray-only default means no extra window steals
+  space or focus.
 - **Live typing modes**: incremental live draft updates the focused field as
   you speak, or paste-at-end inserts once when finished. Clipboard contents are
   restored; Cancel removes the draft.
@@ -91,7 +93,9 @@ The installer is idempotent and:
    `~/.local/bin/persian-dictation`.
 4. Seeds `~/.config/persian-dictation/config.json` with defaults (`language:
    fa`, `auto_english: true`, `hotkey: <Alt>x`, `trigger_mode: hold`,
-   `typing_mode: incremental`, `autostart: true`) only on first install;
+   `typing_mode: incremental`, `partial_chunk_sec: 2.0`,
+   `partial_interval_sec: 0.8`, `partial_overlap_sec: 0.6`,
+   `autostart: true`) only on first install;
    existing values are preserved on reinstall (the hotkey/label are refreshed
    to match the registered GNOME shortcut), and any legacy `glossary.json` is
    **deleted**.

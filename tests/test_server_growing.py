@@ -342,6 +342,16 @@ class GrowingServerTests(unittest.TestCase):
         second = threading.Thread(target=worker, args=("B", 6.0, "partial"))
         third = threading.Thread(target=worker, args=("C", 7.0, "final"))
         second.start()
+        # Register B before C so the test deterministically exercises the
+        # normal Orca order (partial first, then a longer final). An
+        # out-of-order partial arriving after a longer final is covered by
+        # test_growing_request_tracker_rules.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if server.growing_tracker.active_count() == 2:
+                break
+            time.sleep(0.01)
+        self.assertEqual(server.growing_tracker.active_count(), 2)
         third.start()
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -383,6 +393,8 @@ class GrowingServerTests(unittest.TestCase):
         final = self.call(wav_bytes(pcm), headers=final_headers)
         self.assertEqual(final["text"], " ".join(f"w{i}" for i in range(8)))
         self.assertEqual(server.growing_tracker.active_count(), 0)
+        # One-off dictation chunks must not consume prefix-cache streams.
+        self.assertEqual(server.prefix_cache.stats()["entries"], 0)
 
     # REQ-1 malformed or non-PCM WAVs fall back cleanly and temp files are cleaned
     def test_pcm_decode_validation_and_temp_cleanup(self):
@@ -397,6 +409,26 @@ class GrowingServerTests(unittest.TestCase):
         response = self.call(wav_bytes(block_pcm(8)))
         self.assertIsInstance(response, dict)
         self.assertTrue(self.capture_empty())
+
+
+class StartupPreloadTests(unittest.TestCase):
+    def test_preload_default_pack_ids_include_english_merger(self):
+        self.assertEqual(server.preload_pack_ids(), ["fa", "en-fa"])
+
+    def test_preload_loads_once_and_skips_failures(self):
+        manager = server.ModelManager()
+        calls: list[str] = []
+
+        def fake_load(pack_id: str):
+            calls.append(pack_id)
+            if pack_id == "en-fa":
+                raise RuntimeError("missing pack")
+            return object()
+
+        manager._load_model = fake_load
+        self.assertEqual(manager.preload(["fa", "en-fa", "fa", "zz-unknown"]), ["fa"])
+        self.assertEqual(calls, ["fa", "en-fa"])
+        self.assertEqual(manager.loaded(), ["fa"])
 
 
 class MergeAndCacheUnitTests(unittest.TestCase):
@@ -564,11 +596,15 @@ class MergeAndCacheUnitTests(unittest.TestCase):
         later = tracker.register("client", "cfg", b"abcdefghijkl", is_final=False)
         self.assertFalse(tracker.is_stale(final))
         self.assertFalse(tracker.is_stale(later))
-        self.assertEqual(tracker.active_count(), 7)
+        # An out-of-order partial already covered by a longer final is stale.
+        backfill = tracker.register("client", "cfg", b"abcdefgh", is_final=False)
+        self.assertTrue(tracker.is_stale(backfill))
+        self.assertFalse(tracker.is_stale(final))
+        self.assertEqual(tracker.active_count(), 8)
         tracker.finish(a)
         tracker.finish(final)
         self.assertFalse(tracker.is_stale(final))
-        self.assertEqual(tracker.active_count(), 5)
+        self.assertEqual(tracker.active_count(), 6)
         tracker.clear()
         self.assertEqual(tracker.active_count(), 0)
 

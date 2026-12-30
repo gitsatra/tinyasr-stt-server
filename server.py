@@ -316,6 +316,30 @@ if DEFAULT_PACK is None:
     )
     sys.stderr.flush()
     DEFAULT_PACK = fallback
+PRELOAD_ENABLED = os.environ.get("TINYASR_PRELOAD", "1").strip().lower() not in {
+    "0",
+    "false",
+    "off",
+    "no",
+}
+
+
+def preload_pack_ids() -> list[str]:
+    """Packs loaded at startup: default base pack plus its English merger pack."""
+    raw = os.environ.get("TINYASR_PRELOAD_PACKS", "").strip()
+    if raw:
+        candidates = [item.strip() for item in raw.replace(";", ",").split(",") if item.strip()]
+    else:
+        base_pack = resolve_language(REQUESTED_DEFAULT) or DEFAULT_PACK
+        candidates = [base_pack]
+        en_pack = _english_pack_for(base_pack)
+        if en_pack and en_pack != base_pack:
+            candidates.append(en_pack)
+    out: list[str] = []
+    for pack_id in candidates:
+        if pack_id in CATALOG and pack_id not in out:
+            out.append(pack_id)
+    return out
 
 
 def _unsupported_message(value: str | None, field: str) -> str:
@@ -423,6 +447,32 @@ class ModelManager:
             sys.stderr.flush()
             return loaded
         raise ModelLoadError(f"could not load TinyASR pack {pack_id!r}: {last_error}")
+
+    def preload(self, pack_ids: list[str] | None = None) -> list[str]:
+        """Load the requested packs eagerly; failures are logged, not fatal."""
+        ids = list(preload_pack_ids() if pack_ids is None else pack_ids)
+        ready: list[str] = []
+        for pack_id in dict.fromkeys(ids):
+            if pack_id not in CATALOG:
+                sys.stderr.write(f"[tinyasr] preload skipped unknown pack={pack_id}\n")
+                sys.stderr.flush()
+                continue
+            started = time.monotonic()
+            try:
+                with self._infer_lock:
+                    self._get_locked(pack_id)
+            except Exception as exc:  # noqa: BLE001 - keep server serving other packs
+                sys.stderr.write(
+                    f"[tinyasr] preload skipped pack={pack_id}: {exc!r}\n"
+                )
+                sys.stderr.flush()
+                continue
+            ready.append(pack_id)
+            sys.stderr.write(
+                f"[tinyasr] preload pack={pack_id} in {time.monotonic() - started:.2f}s\n"
+            )
+            sys.stderr.flush()
+        return ready
 
     def _get_locked(self, pack_id: str) -> Model:
         """Return the loaded pack, loading/evicting as needed. Caller holds _infer_lock."""
@@ -1190,18 +1240,28 @@ class GrowingRequestTracker:
         is_final: bool,
     ) -> int:
         token = next(self._next_id)
+        stale_new = False
         with self._lock:
             for old in self._records.values():
                 if old.client != client or old.config_key != config_key:
                     continue
+                if old.is_final:
+                    # An out-of-order partial whose audio is already fully
+                    # covered by a longer final must not run. A longer partial
+                    # after a final may be a new utterance and is kept.
+                    if (
+                        not is_final
+                        and len(old.pcm) >= len(pcm)
+                        and old.pcm.startswith(pcm)
+                    ):
+                        stale_new = True
+                    continue
                 if len(old.pcm) > len(pcm) or not pcm.startswith(old.pcm):
                     continue
-                if old.is_final:
-                    continue
                 old.stale = True
-            self._records[token] = _PendingGrowingRequest(
-                client, config_key, pcm, is_final
-            )
+            record = _PendingGrowingRequest(client, config_key, pcm, is_final)
+            record.stale = stale_new
+            self._records[token] = record
             if len(self._records) > self._max_active:
                 for old_token, old in list(self._records.items()):
                     if old_token == token:
@@ -1475,6 +1535,9 @@ async def transcribe(
         dual_payload: dict[str, Any] | None = None
         cache_key = _cache_config_key(plan, language_label)
         decoded_pcm = _decode_pcm_wav(data)
+        # Dictation chunk requests (session/seq headers) carry one-off audio;
+        # keep the bounded prefix cache dedicated to growing-buffer clients.
+        use_prefix_cache = decoded_pcm is not None and not session and not raw_seq
         if decoded_pcm is not None and not session and not raw_seq:
             client = getattr(request, "client", None) if request is not None else None
             client_host = str(getattr(client, "host", "") or "")
@@ -1513,7 +1576,7 @@ async def transcribe(
 
         def _infer() -> dict[str, Any]:
             request_started = time.time()
-            if decoded_pcm is not None:
+            if use_prefix_cache:
                 entry, exact = prefix_cache.find(decoded_pcm, cache_key)
                 if exact and entry is not None:
                     cache_meta.clear()
@@ -1576,7 +1639,7 @@ async def transcribe(
                                         pass
             raw = _infer_raw(path)
             payload = _normalize_payload(raw)
-            if decoded_pcm is not None:
+            if use_prefix_cache:
                 prefix_cache.store(decoded_pcm, cache_key, payload)
             cache_meta.clear()
             cache_meta.update(
@@ -1613,7 +1676,7 @@ async def transcribe(
                 )
             sys.stderr.flush()
 
-        if decoded_pcm is not None:
+        if use_prefix_cache:
             hit_entry, hit_exact = prefix_cache.find(decoded_pcm, cache_key)
             if hit_exact and hit_entry is not None:
                 cache_meta.clear()
@@ -1699,4 +1762,12 @@ async def transcribe(
 
 
 if __name__ == "__main__":
+    if PRELOAD_ENABLED:
+        _preload_started = time.monotonic()
+        _preload_ready = manager.preload()
+        sys.stderr.write(
+            f"[tinyasr] preload complete packs={','.join(_preload_ready)} "
+            f"in {time.monotonic() - _preload_started:.2f}s\n"
+        )
+        sys.stderr.flush()
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

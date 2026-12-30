@@ -54,7 +54,8 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg["notifications"])
         self.assertFalse(cfg["show_hud"])
         self.assertEqual(cfg["partial_chunk_sec"], 2.0)
-        self.assertEqual(cfg["partial_overlap_sec"], 0.2)
+        self.assertEqual(cfg["partial_interval_sec"], 0.8)
+        self.assertEqual(cfg["partial_overlap_sec"], 0.6)
         # No glossary file or API exists anymore.
         self.assertFalse((self.dir / "glossary.json").exists())
         self.assertFalse(hasattr(self.store, "glossary_path"))

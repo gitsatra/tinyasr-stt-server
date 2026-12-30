@@ -41,7 +41,7 @@ from .shortcut import ShortcutStateMachine  # noqa: E402
 
 HUD_DONE_MS = 1800
 HUD_ERROR_MS = 3200
-TICK_MS = 120
+TICK_MS = 60
 
 
 def log(message: str) -> None:

@@ -273,7 +273,10 @@ Client streaming behavior:
   last accepted partial, or any partial arriving after that session's final,
   returns HTTP 200 `{"text":"","skipped":true}` immediately without reading or
   transcribing the audio. Queued partials that become stale before they run
-  are also skipped without inference.
+  are also skipped without inference. Requests carrying both
+  `X-Dictation-Session` and `X-Dictation-Seq` bypass the headerless
+  growing-buffer prefix cache, so bounded dictation chunks neither pollute nor
+  evict Orca's growing-stream cache entries.
 - Headerless growing-buffer clients such as **Orca IDE's own microphone**
   send the whole accumulated PCM WAV on every preview (about every 1.5 s,
   growing by about 1.5 s of audio), with only
@@ -286,7 +289,8 @@ Client streaming behavior:
   (previous duration minus a 1 s safe suffix, plus a 1 s context overlap),
   merges words on overlap boundaries, and returns HTTP 200
   `{"text":"","skipped":true}` for queued older partials superseded by a
-  newer growing buffer. Final requests are never cancelled by partials. An
+  newer growing buffer, and for an out-of-order partial already fully covered
+  by a longer final. Final requests are never cancelled by partials. An
   exact replay of a cached buffer returns the cached text immediately; a
   changed or truncated buffer is re-transcribed rather than reusing
   incompatible audio.
@@ -311,10 +315,14 @@ language pack, `409` download attempted offline, `503` model unavailable
 
 ## Models, cache, and environment variables
 
-- Packs load lazily on first request and are bounded by a max-2 LRU cache by
-  default; eviction drops the loaded model object. Transcriptions run through
-  a single dedicated inference worker: final requests are served first, and
-  superseded partials are skipped before inference.
+- At startup the server preloads the default base pack plus its English
+  merger pack (default `fa` and `en-fa`, about 0.9 s) when `TINYASR_PRELOAD`
+  is enabled, so the first dictation/Orca request does not pay model-load
+  latency. Remaining packs load lazily on first request and are bounded by a
+  max-2 LRU cache by default; eviction drops the loaded model object.
+  Transcriptions run through a single dedicated inference worker: final
+  requests are served first, and superseded partials are skipped before
+  inference.
 - 16 kHz mono 16-bit PCM WAV uploads (the dictation client's format) are read
   with the stdlib `wave` module; other formats/rates go through PyAV.
 - Local model files `<pack>.tzf.gz` in `TINYASR_MODELS_DIR` are preferred when
@@ -346,6 +354,8 @@ language pack, `409` download attempted offline, `503` model unavailable
 | `TINYASR_VAD_PATH` | unset | Explicit Silero VAD file; otherwise `TINYASR_MODELS_DIR/silero_vad.onnx.gz`, else TinyASR's own default cache |
 | `TINYASR_MAX_LOADED_MODELS` | `2` | Maximum packs kept loaded (LRU) |
 | `TINYASR_THREADS` | `4` | TinyASR native inference threads per loaded pack (clamped 1–64); dual packs run their passes concurrently |
+| `TINYASR_PRELOAD` | `1` | Preload startup packs before accepting requests; `0`/`false`/`off`/`no` disables |
+| `TINYASR_PRELOAD_PACKS` | unset | Comma- or semicolon-separated catalog pack IDs to preload; default is the default base pack plus its English merger pack (`fa,en-fa`) |
 | `TINYASR_TMP_DIR` | `~/.cache/tinyasr-tmp` | Temporary upload directory (deleted after each request) |
 | `TINYASR_PREFIX_CACHE_STREAMS` | `4` | Maximum in-memory growing-buffer prefix streams (clamped 1–32) |
 | `TINYASR_PREFIX_CACHE_MB` | `64` | Maximum total in-memory prefix cache size in MiB (clamped 1–1024) |
@@ -396,7 +406,8 @@ bash dictation/scripts/install.sh
 Defaults: shortcut **Alt+X** (hold-to-talk; toggle mode selectable in
 settings), base language `fa` with automatic mixed English **ON**, typing mode
 incremental, streaming chunk cap `partial_chunk_sec=2.0` with
-`partial_overlap_sec=0.2`, preview overlay **`show_hud=false`** (tray status
+`partial_interval_sec=0.8`, `partial_overlap_sec=0.6` and a 60 ms controller
+tick, preview overlay **`show_hud=false`** (tray status
 only; no HUD window is created or mapped), GNOME shortcut name
 `Persian Dictation`, settings toggle **"Detect English words while speaking
 another language"**. The manual glossary UI and file are removed; existing
@@ -405,7 +416,7 @@ another language"**. The manual glossary UI and file are removed; existing
 ## Tests and verification
 
 Server tests are offline (fake model manager, no network, no live port
-required; 69 tests):
+required; 71 tests):
 
 ```sh
 ~/.local/share/tinyasr/venv/bin/python -m unittest \
@@ -413,8 +424,8 @@ required; 69 tests):
   tests.test_server_growing -v
 ```
 
-Dictation unit tests (145 tests; no network, never contacts the live port
-18765):
+Dictation unit tests (145 tests run, 5 opt-in integration tests skipped;
+no network, never contacts the live port 18765):
 
 ```sh
 cd dictation
@@ -541,6 +552,42 @@ queued stale partial, skipped the running stale partial's response after
 its inference left a useful cached prefix, and returned the final result in
 1.50 s. Real microphone speech and Orca's actual UI timeout path still need
 the owner's manual check on the live service.
+
+### Startup preload and dictation-speed follow-up (synthetic audio)
+
+Measured later on 2026-12-30 with isolated source processes on
+`127.0.0.1:18767` (`TINYASR_OFFLINE=1`, `TINYASR_THREADS=4`, real `fa` and
+`en-fa` packs, mixed Persian/English fixture audio); the live `18765` service
+was not benchmarked and received no synthetic traffic.
+
+- Startup preload: process start to healthy with `loaded:["fa","en-fa"]` took
+  1.25 s; the first 2 s dictation chunk took 0.088 s. With
+  `TINYASR_PRELOAD=0`, health was ready in 0.36 s with `loaded:[]` and the
+  first identical request took 0.943 s (model load included). Preload trades
+  about 0.9 s of startup time for an order-of-magnitude faster first request.
+- Chunk latency on unique 2 s speech slices (cache bypass via dictation
+  headers): median 0.105 s, range 0.083–0.428 s; 1 s chunks median 0.091 s;
+  a 2 s final chunk median 0.124 s (max 0.126 s).
+- Monolithic full-transcription requests: 60 s = 2.01 s, 120 s = 5.27 s,
+  240 s = 9.78 s (360/767/1241 transcript characters).
+- Headerless Orca-style growing streams at 1.5 s steps (40/80/160 requests):
+  60 s total 7.99 s (median 0.144 s, final replay 0.166 s), 120 s total
+  18.96 s (median 0.178 s, final 0.111 s), 240 s total 35.63 s (median
+  0.174 s, final 0.152 s); RSS 380–402 MB and 9 threads.
+- Thread sweep (same environment, 2 s chunk and full 22 s clip): 2/4/6/8/12
+  threads gave full-clip medians 0.334/0.335/0.371/0.318/0.314 s with RSS
+  235/273/332/352/389 MB; default `TINYASR_THREADS=4` remains the balance of
+  speed and memory.
+- Dictation controller realtime simulation (real local server; Persian
+  5.06 s and English 11 s clips), old defaults (interval 1.2 s, overlap
+  0.2 s, tick 120 ms) versus new defaults (0.8 s, 0.6 s, 60 ms): partial
+  previews increased from 4 to 6 on Persian and 9 to 13 on English, with
+  per-request medians around 0.03–0.07 s and final request latency 0.03–0.26 s
+  across runs. Exact transcript text/similarity varied between simulation
+  runs because TinyASR often returns empty or fragmented text on short
+  arbitrary fixture slices (a pre-existing model behavior); therefore the
+  owner's real-mic Alt+X test on the live service is the authoritative
+  quality and speed check.
 
 ### Visual QA screenshots
 
