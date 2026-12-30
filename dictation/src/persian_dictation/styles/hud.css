@@ -1,0 +1,141 @@
+/* Live dictation HUD — theme tokens are substituted at runtime. */
+
+window.hud-window {
+  background-color: transparent;
+}
+
+window.hud-window.preview {
+  background-color: {{preview_bg1}};
+}
+
+.hud-root {
+  background-color: transparent;
+}
+
+.hud-root.preview-root {
+  background-image: linear-gradient(135deg, {{preview_bg1}}, {{preview_bg2}});
+  padding: 34px;
+}
+
+.hud-card {
+  background-color: {{card_bg}};
+  border: 1px solid {{border}};
+  border-radius: 22px;
+  padding: 18px 20px 15px 20px;
+  box-shadow: 0 18px 48px {{shadow}}, 0 2px 8px {{shadow_soft}};
+}
+
+.hud-header {
+  margin-bottom: 2px;
+}
+
+.dot {
+  border-radius: 999px;
+  min-width: 10px;
+  min-height: 10px;
+  background-color: {{muted}};
+}
+
+.dot.listening { background-color: {{danger}}; }
+.dot.processing { background-color: {{warn}}; }
+.dot.done { background-color: {{success}}; }
+.dot.error { background-color: {{danger}}; }
+
+.hud-title {
+  font-family: "Vazirmatn";
+  font-weight: 700;
+  font-size: 14px;
+  color: {{fg}};
+}
+
+.hud-title.success { color: {{success}}; }
+.hud-title.error { color: {{danger}}; }
+.hud-title.listening { color: {{danger}}; }
+
+.chip {
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.chip-accent {
+  background-color: {{accent_soft}};
+  color: {{accent}};
+}
+
+.chip-key {
+  background-color: {{subtle}};
+  color: {{muted}};
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 9px;
+}
+
+.hud-wave {
+  margin-top: 2px;
+  margin-bottom: 0px;
+}
+
+.hud-scroll {
+  background-color: transparent;
+  border-radius: 12px;
+  padding: 8px 10px;
+  min-height: 76px;
+  background-color: {{subtle}};
+}
+
+.hud-scroll.error {
+  background-color: {{danger_soft}};
+}
+
+.hud-text {
+  background-color: transparent;
+  color: {{fg}};
+  font-family: "Vazirmatn";
+  font-size: 14pt;
+}
+
+.hud-text text selection {
+  background-color: {{accent_soft}};
+}
+
+.hud-placeholder {
+  color: {{placeholder}};
+  font-family: "Vazirmatn";
+  font-size: 13.5pt;
+  padding: 8px 12px;
+}
+
+.hud-placeholder.error {
+  color: {{danger}};
+}
+
+.hud-footer {
+  margin-top: 1px;
+}
+
+.hud-hint {
+  color: {{muted}};
+  font-family: "Vazirmatn";
+  font-size: 10.5pt;
+}
+
+.hud-hint.warn {
+  color: {{warn}};
+}
+
+.hud-hint.error {
+  color: {{danger}};
+  font-weight: 600;
+}
+
+.hud-timer {
+  color: {{muted}};
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 10pt;
+  background-color: {{subtle}};
+  border-radius: 8px;
+  padding: 1px 7px;
+}

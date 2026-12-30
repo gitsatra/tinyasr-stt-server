@@ -1,0 +1,22 @@
+# systemd user unit template for the TinyASR speech-to-text server.
+# The install directory below is filled in by scripts/install.sh
+# (default: $HOME/.local/share/tinyasr), which installs this file as
+# ~/.config/systemd/user/tinyasr-speech.service.
+[Unit]
+Description=TinyASR local OpenAI-compatible speech-to-text server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=@APP_DIR@/venv/bin/python @APP_DIR@/server.py
+Restart=on-failure
+RestartSec=2
+Environment=TINYASR_DEFAULT_LANGUAGE=fa
+Environment=TINYASR_HOST=127.0.0.1
+Environment=TINYASR_PORT=@PORT@
+Environment=TINYASR_MODELS_DIR=@APP_DIR@/models
+Environment=TINYASR_MAX_LOADED_MODELS=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

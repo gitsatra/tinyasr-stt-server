@@ -1,0 +1,29 @@
+# Local runtime / caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.tmp
+
+# Model binaries and local caches (downloaded on demand, never committed)
+models/
+*.tzf.gz
+*.tzf
+*.onnx
+*.onnx.gz
+*.onnx*
+
+# Secrets and Orca provider config
+*.enc
+.env
+.env.*
+
+# Local backups
+*.bak
+*.bak-*
+*.orig
+
+# Local agent work directory
+.agent/

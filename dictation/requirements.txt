@@ -1,0 +1,7 @@
+# Persian Dictation has no pip/PyPI dependencies.
+# Python 3.12+ standard library only, plus system packages (install.sh installs only
+# ydotool, wl-clipboard, pulseaudio-utils and fonts-vazirmatn when missing; the
+# rest must pre-exist):
+#   python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-ayatanaappindicator3-0.1,
+#   ydotool, wl-clipboard, pulseaudio-utils, fonts-vazirmatn
+# Tested on Ubuntu 26.04 LTS / GNOME 50 Wayland (Python 3.14).
