@@ -28,6 +28,14 @@ the 38 recognizer packs in its pinned catalog.
   before partials, drops superseded partials without inference, and reads
   16 kHz mono WAV uploads with the stdlib `wave` module instead of starting a
   PyAV/FFmpeg thread pool.
+- **Headerless growing-buffer clients (Orca IDE)**: clients that re-upload the
+  whole accumulated WAV on every preview are supported too. The server keeps
+  a bounded in-memory prefix transcript cache (default 4 streams / 64 MiB,
+  keyed by the resolved language/mix plan), transcribes only the new tail
+  plus a short overlap, and skips older queued partials from the same client
+  that a newer growing buffer has superseded. An identical replay (for
+  example Orca's final request after its last preview) is served from the
+  cached transcript.
 - **Privacy**: the server binds loopback only, sends no telemetry, and deletes
   each temporary upload after its request. The dictation app keeps audio and
   transcripts in memory only. No model binaries are stored in this repository;
@@ -41,7 +49,7 @@ the 38 recognizer packs in its pinned catalog.
 |---|---|
 | `server.py` | FastAPI OpenAI-compatible STT server, 38-pack catalog, language download API |
 | `dual_language.py` | Generic base + English merger (script-aware phonetic matching, gap insertion, crop refinement) |
-| `tests/` | Server unit tests (`test_server.py`, `test_server_languages.py`, `test_dual_language.py`) |
+| `tests/` | Server unit tests (`test_server.py`, `test_server_languages.py`, `test_server_growing.py`, `test_dual_language.py`) |
 | `dictation/` | GNOME dictation app, installer/uninstaller, tests, icons, screenshots |
 | `scripts/install.sh` | Idempotent server installer (venv, pinned deps, unit, health check) |
 | `scripts/download-models.py` | Prefetch model packs for offline use |
@@ -256,8 +264,7 @@ Multipart form fields:
 | `response_format` | `json` (default, `{"text":"..."}`), `text` (plain text), or `verbose_json` (for mixed requests adds `task`, `language`, `duration`, `words`, `packs`, `baseline`, `passes`, `gaps`, `replacements`, `warnings`, `elapsed_sec`). |
 | `prompt`, `temperature` | Accepted for OpenAI compatibility and ignored. |
 
-Optional streaming headers (sent by the bundled dictation app; older clients
-can omit them and keep the unchanged behavior):
+Client streaming behavior:
 
 - `X-Orca-Transcription-Phase`: `partial` or `final` (anything else is treated
   as final). Final requests have scheduler priority over partials.
@@ -267,6 +274,22 @@ can omit them and keep the unchanged behavior):
   returns HTTP 200 `{"text":"","skipped":true}` immediately without reading or
   transcribing the audio. Queued partials that become stale before they run
   are also skipped without inference.
+- Headerless growing-buffer clients such as **Orca IDE's own microphone**
+  send the whole accumulated PCM WAV on every preview (about every 1.5 s,
+  growing by about 1.5 s of audio), with only
+  `X-Orca-Transcription-Phase: partial` and no session/sequence headers.
+  Orca's preview timeout is 8 s; its final request sends the same full buffer
+  once without the phase header (30 s audio → 34.7 s timeout, 60 s → 45.4 s,
+  120 s → 60.7 s, 240 s → 91.4 s, 600 s → 183.6 s). The server treats such
+  requests as one growing stream per client/config: it reuses the cached
+  transcript prefix for the audio already decoded, runs only the valid tail
+  (previous duration minus a 1 s safe suffix, plus a 1 s context overlap),
+  merges words on overlap boundaries, and returns HTTP 200
+  `{"text":"","skipped":true}` for queued older partials superseded by a
+  newer growing buffer. Final requests are never cancelled by partials. An
+  exact replay of a cached buffer returns the cached text immediately; a
+  changed or truncated buffer is re-transcribed rather than reusing
+  incompatible audio.
 
 Mixed recognition runs the base pack and an English pass, then merges them:
 the English pass inserts or replaces English words in internal/edge gaps and
@@ -305,6 +328,12 @@ language pack, `409` download attempted offline, `503` model unavailable
 - Uploaded audio is written to `TINYASR_TMP_DIR` (default
   `$XDG_CACHE_HOME/tinyasr-tmp` or `~/.cache/tinyasr-tmp`, mode `0700`),
   removed after each request, and never retained.
+- For headerless growing-buffer requests, decoded 16 kHz mono PCM and the
+  normalized transcript are also kept in a bounded in-memory LRU prefix cache
+  (default 4 streams / 64 MiB, total, never written to disk). Entries are
+  evicted by LRU when either bound is exceeded; unchanged entries can serve
+  exact repeats and prefix reuse, and temporary tail WAVs are deleted after
+  each request like uploaded audio.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -318,6 +347,8 @@ language pack, `409` download attempted offline, `503` model unavailable
 | `TINYASR_MAX_LOADED_MODELS` | `2` | Maximum packs kept loaded (LRU) |
 | `TINYASR_THREADS` | `4` | TinyASR native inference threads per loaded pack (clamped 1–64); dual packs run their passes concurrently |
 | `TINYASR_TMP_DIR` | `~/.cache/tinyasr-tmp` | Temporary upload directory (deleted after each request) |
+| `TINYASR_PREFIX_CACHE_STREAMS` | `4` | Maximum in-memory growing-buffer prefix streams (clamped 1–32) |
+| `TINYASR_PREFIX_CACHE_MB` | `64` | Maximum total in-memory prefix cache size in MiB (clamped 1–1024) |
 | `TINYASR_OFFLINE` | `false` | `1`/`true`/`yes`/`on` forbids downloads (`POST .../download` returns `409` before the installed check) and network fetch; only local/cached packs work |
 
 Installer overrides: `TINYASR_APP_DIR`, `TINYASR_PORT`, `PYTHON_BIN`.
@@ -374,11 +405,12 @@ another language"**. The manual glossary UI and file are removed; existing
 ## Tests and verification
 
 Server tests are offline (fake model manager, no network, no live port
-required; 58 tests):
+required; 69 tests):
 
 ```sh
 ~/.local/share/tinyasr/venv/bin/python -m unittest \
-  tests.test_dual_language tests.test_server tests.test_server_languages -v
+  tests.test_dual_language tests.test_server tests.test_server_languages \
+  tests.test_server_growing -v
 ```
 
 Dictation unit tests (145 tests; no network, never contacts the live port
@@ -463,6 +495,52 @@ TinyASR default 1 thread) took 4.95–5.68 s wall time; the new server
 (2.1–2.4x faster) and returned byte-identical transcript text on every run.
 Real microphone speech was not benchmarked on the live service, so the
 relative speedup is the supported claim, not an exact live-audio latency.
+
+### Orca headerless growing-buffer benchmark (synthetic audio)
+
+Measured on 2026-12-30 on isolated loopback servers `18767` (new) and `18768`
+(baseline commit `449adc0` extracted with `git archive`), never the live
+service on `18765`. Audio was the 530 s synthetic `espeak-ng` corpus used
+above; clips started at different utterance boundaries so benchmark clips
+did not share prefixes. Models were warmed with an unrelated 2 s clip before
+the monolithic runs. Threads stayed at 9 and no live traffic was sent.
+
+Monolithic first request (one full-buffer request per clip, `verbose_json`;
+includes normal inference; transcript characters matched between old and new):
+
+| Audio in one request | Old wall | New wall | Old max RSS | New max RSS |
+|---|---|---|---|---|
+| 30 s | 0.888 s | 0.876 s | 266.9 MB | 265.7 MB |
+| 60 s | 2.797 s | 1.991 s | 264.9 MB | 270.2 MB |
+| 120 s | 4.099 s | 3.496 s | 272.1 MB | 317.9 MB |
+| 180 s | 7.914 s | 7.192 s | 399.5 MB | 368.4 MB |
+| 240 s | 5.711 s | 5.806 s | 400.0 MB | 377.4 MB |
+
+Sequential Orca-style growing stream: one request in flight at a time, a
+partial every 1.5 s of audio (same headerless growing WAV shape as Orca
+IDE's microphone), then one final request replaying the full buffer. No
+extra 1.5 s timer sleep was added, so these walls are lower bounds for a
+real-time client; each new server process was restarted per clip (the first
+request includes model load).
+
+| Audio | Server | Requests | Total wall | Median partial | Max partial | Final replay | RSS / threads |
+|---|---|---|---|---|---|---|---|
+| 30 s | old | 20 | 15.897 s | 0.654 s | 1.633 s | 1.628 s | 403.0 MB / 9 |
+| 30 s | new | 20 | 5.264 s | 0.180 s | 1.004 s | 0.029 s | 200.4 MB / 9 |
+| 60 s | old | 40 | 52.724 s | 1.408 s | 2.905 s | 2.402 s | 404.8 MB / 9 |
+| 60 s | new | 40 | 10.176 s | 0.192 s | 1.366 s | 0.032 s | 204.6 MB / 9 |
+| 120 s | new | 80 | 27.799 s | 0.215 s | 1.303 s | 0.042 s | 210.0 MB / 9 |
+
+The old server re-ran full inference for every growing partial; the new
+server reused its cached prefix, so a 60 s growing stream spent 10.2 s total
+instead of 52.7 s and each post-first partial stayed far below Orca's 8 s
+preview timeout. The 120 s stream's final identical buffer replay took
+42 ms from the cache instead of another full inference. A separate
+three-request race (30 s partial, 33 s partial, 36 s final) skipped the
+queued stale partial, skipped the running stale partial's response after
+its inference left a useful cached prefix, and returned the final result in
+1.50 s. Real microphone speech and Orca's actual UI timeout path still need
+the owner's manual check on the live service.
 
 ### Visual QA screenshots
 

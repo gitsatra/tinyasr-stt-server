@@ -10,15 +10,18 @@ import gc
 import asyncio
 import concurrent.futures
 import heapq
+import io
 import itertools
 import json
 import hashlib
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import wave
 from collections import OrderedDict
 from importlib.resources import files
 from pathlib import Path
@@ -60,6 +63,18 @@ HOST = os.environ.get("TINYASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TINYASR_PORT", "18765"))
 MAX_LOADED_MODELS = max(1, int(os.environ.get("TINYASR_MAX_LOADED_MODELS", "2")))
 INFER_THREADS = max(1, min(64, int(os.environ.get("TINYASR_THREADS", "4"))))
+PREFIX_CACHE_MAX_STREAMS = max(
+    1, min(32, int(os.environ.get("TINYASR_PREFIX_CACHE_STREAMS", "4")))
+)
+PREFIX_CACHE_MAX_MB = max(
+    1, min(1024, int(os.environ.get("TINYASR_PREFIX_CACHE_MB", "64")))
+)
+PREFIX_CACHE_MAX_BYTES = PREFIX_CACHE_MAX_MB * 1024 * 1024
+PREFIX_SAFE_SUFFIX_SEC = 1.0
+PREFIX_CONTEXT_SEC = 1.0
+PREFIX_MIN_PREV_SEC = 3.0
+SAMPLE_RATE = 16000
+BYTES_PER_SECOND = SAMPLE_RATE * 2
 OFFLINE = os.environ.get("TINYASR_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
 MODEL_ALIASES = {"", "tinyasr", "default", "auto", "whisper-1"}
 AUTO_LANGUAGE = {"", "auto", "detect"}
@@ -428,7 +443,10 @@ class ModelManager:
                 sys.stderr.flush()
         return loaded
 
-    def transcribe(self, pack_id: str, path: str, language: str | None) -> str:
+    def transcribe_result(
+        self, pack_id: str, path: str, language: str | None
+    ) -> dict[str, Any]:
+        """Transcribe one file and keep word timestamps for prefix reuse."""
         with self._infer_lock:
             model = self._get_locked(pack_id)
             languages = model.languages
@@ -436,7 +454,25 @@ class ModelManager:
             if language and language in languages:
                 restrict = [language]
             result = model.transcribe(path, language=restrict)
-            return (result.text or "").strip()
+            text = (getattr(result, "text", "") or "").strip()
+            words: list[dict[str, Any]] = []
+            for raw in getattr(result, "words", ()) or ():
+                piece = getattr(raw, "text", None)
+                if piece is None:
+                    piece = getattr(raw, "word", "")
+                words.append(
+                    {
+                        "word": str(piece or ""),
+                        "start": round(float(getattr(raw, "start", 0.0) or 0.0), 3),
+                        "end": round(float(getattr(raw, "end", 0.0) or 0.0), 3),
+                        "join": bool(getattr(raw, "join", False)),
+                        "source": "baseline",
+                    }
+                )
+            return {"text": text, "words": words}
+
+    def transcribe(self, pack_id: str, path: str, language: str | None) -> str:
+        return self.transcribe_result(pack_id, path, language)["text"]
 
     def transcribe_mixed(
         self,
@@ -508,6 +544,350 @@ class ModelManager:
         fa_pack = resolve_language("fa") or DEFAULT_PACK
         en_pack = _english_pack_for(fa_pack)
         return self.transcribe_mixed(path, work_dir, fa_pack, "fa", en_pack, [], True)
+
+
+def _decode_pcm_wav(data: bytes) -> bytes | None:
+    """Return 16 kHz mono s16le PCM for a PCM WAV upload, else None.
+
+    Orca IDE and the dictation app both upload standard 44-byte-header PCM
+    WAVs.  Decoding those in memory avoids touching the temp capture path for
+    cache hits and lets the server compare streaming prefixes byte-for-byte.
+    Other containers/rates fall back to the normal temp-file decode path.
+    """
+    if len(data) < 44:
+        return None
+    try:
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            if (
+                wav.getnchannels() != 1
+                or wav.getsampwidth() != 2
+                or wav.getframerate() != SAMPLE_RATE
+            ):
+                return None
+            frames = wav.getnframes()
+            if frames <= 0:
+                return None
+            pcm = wav.readframes(frames)
+    except (wave.Error, EOFError, OSError, ValueError):
+        return None
+    return pcm if len(pcm) >= 2 else None
+
+
+def _pcm_wav_bytes(pcm: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def _write_temp_wav(pcm: bytes) -> str:
+    fd, path = tempfile.mkstemp(
+        suffix=".wav", prefix="tinyasr-tail-", dir=str(CAPTURE_TMP_DIR)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_pcm_wav_bytes(pcm))
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _word_key(word: dict[str, Any]) -> str:
+    text = str(word.get("word", "") or "").strip().lower()
+    return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
+
+
+def _normalize_word(raw: Any, offset: float = 0.0, default_source: str = "baseline") -> dict[str, Any]:
+    if isinstance(raw, dict):
+        word = raw.get("word", raw.get("text", ""))
+        start = float(raw.get("start", 0.0) or 0.0)
+        end = float(raw.get("end", start) or start)
+        join = bool(raw.get("join", False))
+        source = str(raw.get("source") or default_source)
+    else:
+        word = getattr(raw, "text", None)
+        if word is None:
+            word = getattr(raw, "word", "")
+        start = float(getattr(raw, "start", 0.0) or 0.0)
+        end = float(getattr(raw, "end", start) or start)
+        join = bool(getattr(raw, "join", False))
+        source = str(getattr(raw, "source", None) or default_source)
+    return {
+        "word": str(word or ""),
+        "start": round(start + offset, 3),
+        "end": round(end + offset, 3),
+        "join": join,
+        "source": source,
+    }
+
+
+def _payload_words(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    raw = payload.get("words", None)
+    if raw is None or not isinstance(raw, list):
+        return None
+    return [_normalize_word(item) for item in raw]
+
+
+def _normalize_payload(payload: dict[str, Any], offset: float = 0.0) -> dict[str, Any]:
+    out = dict(payload)
+    raw_words = payload.get("words", None)
+    out["words"] = (
+        None
+        if raw_words is None
+        else [_normalize_word(item, offset=offset) for item in raw_words]
+    )
+    for key in ("gaps", "replacements"):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        shifted: list[Any] = []
+        for item in items:
+            if not isinstance(item, dict):
+                shifted.append(item)
+                continue
+            entry = dict(item)
+            for field in ("start", "end"):
+                value = entry.get(field)
+                if value is not None:
+                    try:
+                        entry[field] = round(float(value) + offset, 3)
+                    except (TypeError, ValueError):
+                        pass
+            shifted.append(entry)
+        out[key] = shifted
+    out["text"] = str(payload.get("text", "") or "").strip()
+    return out
+
+
+def _words_text(words: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for index, word in enumerate(words):
+        if index and not word.get("join"):
+            parts.append(" ")
+        parts.append(str(word.get("word", "") or ""))
+    return re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+
+
+def _merge_incremental_payload(
+    cached: dict[str, Any], tail: dict[str, Any], safe_time: float
+) -> dict[str, Any]:
+    """Merge cached prefix words with a shifted trailing transcription."""
+    cached_words = _payload_words(cached) or []
+    tail_words = _payload_words(tail) or []
+    keep = [w for w in cached_words if float(w["end"]) <= safe_time + 1e-6]
+
+    drop_until = -1
+    if keep and tail_words:
+        max_overlap = min(len(keep), len(tail_words), 6)
+        for size in range(max_overlap, 0, -1):
+            needle = [_word_key(w) for w in keep[-size:]]
+            if any(not key for key in needle):
+                continue
+            candidates: list[tuple[float, int]] = []
+            for start in range(0, len(tail_words) - size + 1):
+                window = tail_words[start : start + size]
+                if [_word_key(w) for w in window] != needle:
+                    continue
+                delta = abs(
+                    float(window[-1]["start"]) - float(keep[-1]["start"])
+                )
+                if delta <= 2.0:
+                    candidates.append((delta, start))
+            if candidates:
+                _, start = min(candidates)
+                drop_until = start + size
+                break
+
+    if drop_until >= 0:
+        tail_keep = tail_words[drop_until:]
+    else:
+        tail_keep = [
+            w for w in tail_words if float(w["end"]) > safe_time + 1e-6
+        ]
+        if keep and tail_keep:
+            last_key = _word_key(keep[-1])
+            first_key = _word_key(tail_keep[0])
+            if (
+                last_key
+                and last_key == first_key
+                and float(tail_keep[0]["start"]) <= float(keep[-1]["end"]) + 0.35
+            ):
+                tail_keep = tail_keep[1:]
+
+    merged_words = keep + tail_keep
+    merged = dict(cached)
+    merged["words"] = merged_words
+    merged["text"] = _words_text(merged_words)
+
+    passes = dict(cached.get("passes") or {})
+    for key, value in (tail.get("passes") or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            passes[key] = passes.get(key, 0) + value
+        else:
+            passes[key] = value
+    passes["incremental_chunks"] = int(passes.get("incremental_chunks", 1)) + 1
+    merged["passes"] = passes
+
+    for key in ("gaps", "replacements"):
+        old_items = cached.get(key) or []
+        new_items = tail.get(key) or []
+        kept: list[Any] = []
+        for item in old_items:
+            if not isinstance(item, dict) or item.get("end") is None:
+                kept.append(item)
+            elif float(item["end"]) <= safe_time + 1e-6:
+                kept.append(item)
+        for item in new_items:
+            if not isinstance(item, dict) or item.get("end") is None:
+                kept.append(item)
+            elif float(item["end"]) > safe_time + 1e-6:
+                kept.append(item)
+        merged[key] = kept
+
+    warnings: list[str] = []
+    for source in (cached.get("warnings") or [], tail.get("warnings") or []):
+        for warning in source:
+            if warning not in warnings:
+                warnings.append(warning)
+    merged["warnings"] = warnings
+    merged["packs"] = list(
+        dict.fromkeys(list(cached.get("packs") or []) + list(tail.get("packs") or []))
+    )
+    merged["baseline"] = tail.get("baseline") or cached.get("baseline")
+    try:
+        elapsed = float(cached.get("elapsed_sec") or 0.0) + float(
+            tail.get("elapsed_sec") or 0.0
+        )
+        merged["elapsed_sec"] = round(elapsed, 3)
+    except (TypeError, ValueError):
+        pass
+    return merged
+
+
+class PrefixCacheEntry:
+    __slots__ = ("id", "pcm", "config_key", "payload", "duration", "size")
+
+    def __init__(
+        self,
+        entry_id: int,
+        pcm: bytes,
+        config_key: str,
+        payload: dict[str, Any],
+        size: int,
+    ) -> None:
+        self.id = entry_id
+        self.pcm = pcm
+        self.config_key = config_key
+        self.payload = payload
+        self.duration = len(pcm) / BYTES_PER_SECOND
+        self.size = size
+
+
+class PrefixTranscriptCache:
+    """Bounded in-memory LRU of recent decoded audio prefixes and transcripts."""
+
+    def __init__(
+        self,
+        max_streams: int | None = None,
+        max_bytes: int | None = None,
+    ) -> None:
+        self._max_streams = max(
+            1, int(max_streams if max_streams is not None else PREFIX_CACHE_MAX_STREAMS)
+        )
+        self._max_bytes = max(
+            1, int(max_bytes if max_bytes is not None else PREFIX_CACHE_MAX_BYTES)
+        )
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[int, PrefixCacheEntry] = OrderedDict()
+        self._next_id = itertools.count(1)
+        self._bytes = 0
+        self._hits = 0
+        self._incremental = 0
+
+    @staticmethod
+    def _payload_size(pcm: bytes, payload: dict[str, Any]) -> int:
+        text = str(payload.get("text", "") or "")
+        words = payload.get("words")
+        word_count = len(words) if isinstance(words, list) else 0
+        return len(pcm) + len(text.encode("utf-8")) + word_count * 96 + 256
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+            self._hits = 0
+            self._incremental = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "bytes": self._bytes,
+                "max_bytes": self._max_bytes,
+                "max_streams": self._max_streams,
+                "hits": self._hits,
+                "incremental": self._incremental,
+            }
+
+    def find(
+        self, pcm: bytes, config_key: str
+    ) -> tuple[PrefixCacheEntry | None, bool]:
+        with self._lock:
+            best: PrefixCacheEntry | None = None
+            exact = False
+            for entry in reversed(self._entries.values()):
+                if entry.config_key != config_key:
+                    continue
+                if len(entry.pcm) > len(pcm) or not pcm.startswith(entry.pcm):
+                    continue
+                if best is None or len(entry.pcm) > len(best.pcm):
+                    best = entry
+                    exact = len(entry.pcm) == len(pcm)
+                    if exact:
+                        break
+            if best is not None:
+                self._entries.move_to_end(best.id)
+                if exact:
+                    self._hits += 1
+            return best, exact
+
+    def store(
+        self,
+        pcm: bytes,
+        config_key: str,
+        payload: dict[str, Any],
+        *,
+        replace_id: int | None = None,
+    ) -> PrefixCacheEntry | None:
+        size = self._payload_size(pcm, payload)
+        if size > self._max_bytes:
+            return None
+        with self._lock:
+            if replace_id is not None and replace_id in self._entries:
+                removed = self._entries.pop(replace_id)
+                self._bytes -= removed.size
+                self._incremental += 1
+            entry = PrefixCacheEntry(
+                next(self._next_id), pcm, config_key, payload, size
+            )
+            self._entries[entry.id] = entry
+            self._bytes += size
+            while self._entries and (
+                len(self._entries) > self._max_streams
+                or self._bytes > self._max_bytes
+            ):
+                _old_id, old = self._entries.popitem(last=False)
+                self._bytes -= old.size
+                if old is entry:
+                    return None
+            return entry
 
 
 def _valid_installed_file(path: Path, asset: dict[str, Any]) -> bool:
@@ -771,8 +1151,127 @@ class InferenceScheduler:
                 future.set_result(result)
 
 
+class _PendingGrowingRequest:
+    __slots__ = ("client", "config_key", "pcm", "is_final", "stale")
+
+    def __init__(
+        self, client: str, config_key: str, pcm: bytes, is_final: bool
+    ) -> None:
+        self.client = client
+        self.config_key = config_key
+        self.pcm = pcm
+        self.is_final = is_final
+        self.stale = False
+
+
+class GrowingRequestTracker:
+    """Latest-wins bookkeeping for headerless growing-buffer requests.
+
+    Orca's own microphone sends the whole accumulated WAV every preview.  A
+    newer request whose PCM extends (or repeats) an older pending partial from
+    the same client/config supersedes the older request.  Dictation sessions
+    use explicit X-Dictation-Session/Seq headers and never enter this tracker.
+    Final requests are never cancelled by partials or by other finals so their
+    callers always get a real result.
+    """
+
+    def __init__(self, max_active: int = 64) -> None:
+        self._lock = threading.Lock()
+        self._records: OrderedDict[int, _PendingGrowingRequest] = OrderedDict()
+        self._next_id = itertools.count(1)
+        self._max_active = max(1, max_active)
+
+    def register(
+        self,
+        client: str,
+        config_key: str,
+        pcm: bytes,
+        *,
+        is_final: bool,
+    ) -> int:
+        token = next(self._next_id)
+        with self._lock:
+            for old in self._records.values():
+                if old.client != client or old.config_key != config_key:
+                    continue
+                if len(old.pcm) > len(pcm) or not pcm.startswith(old.pcm):
+                    continue
+                if old.is_final:
+                    continue
+                old.stale = True
+            self._records[token] = _PendingGrowingRequest(
+                client, config_key, pcm, is_final
+            )
+            if len(self._records) > self._max_active:
+                for old_token, old in list(self._records.items()):
+                    if old_token == token:
+                        continue
+                    old.stale = True
+                    break
+        return token
+
+    def is_stale(self, token: int) -> bool:
+        with self._lock:
+            record = self._records.get(token)
+            return bool(record is not None and record.stale)
+
+    def finish(self, token: int) -> None:
+        with self._lock:
+            self._records.pop(token, None)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._records)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+
+def _cache_config_key(plan: dict[str, Any], language_label: str) -> str:
+    return json.dumps(
+        {"plan": plan, "language_label": language_label},
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _format_transcription_response(
+    payload: dict[str, Any],
+    response_format: str | None,
+    use_dual: bool,
+    language_label: str,
+) -> Any:
+    text = str(payload.get("text", "") or "").strip()
+    fmt = (response_format or "json").strip().lower()
+    if fmt == "text":
+        return PlainTextResponse(text)
+    if use_dual and fmt == "verbose_json":
+        words = payload.get("words", [])
+        duration = round(
+            max((float(w.get("end", 0.0)) for w in words), default=0.0), 3
+        )
+        return {
+            "task": "transcribe",
+            "language": language_label or "mixed",
+            "duration": duration,
+            "text": text,
+            "words": words,
+            "packs": payload.get("packs", []),
+            "baseline": payload.get("baseline"),
+            "passes": payload.get("passes", {}),
+            "gaps": payload.get("gaps", []),
+            "replacements": payload.get("replacements", []),
+            "warnings": payload.get("warnings", []),
+            "elapsed_sec": payload.get("elapsed_sec"),
+        }
+    return {"text": text}
+
+
 tracker = TranscriptTracker()
+growing_tracker = GrowingRequestTracker()
 inference_scheduler = InferenceScheduler()
+prefix_cache = PrefixTranscriptCache()
 
 
 def _error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
@@ -968,15 +1467,35 @@ async def transcribe(
         suffix = ".wav"
     CAPTURE_TMP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, path = tempfile.mkstemp(suffix=suffix, prefix="tinyasr-", dir=str(CAPTURE_TMP_DIR))
+    growing_token: int | None = None
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         started = time.time()
         dual_payload: dict[str, Any] | None = None
-        def _infer() -> Any:
+        cache_key = _cache_config_key(plan, language_label)
+        decoded_pcm = _decode_pcm_wav(data)
+        if decoded_pcm is not None and not session and not raw_seq:
+            client = getattr(request, "client", None) if request is not None else None
+            client_host = str(getattr(client, "host", "") or "")
+            growing_token = growing_tracker.register(
+                client_host,
+                cache_key,
+                decoded_pcm,
+                is_final=(phase == "final"),
+            )
+            if growing_tracker.is_stale(growing_token):
+                sys.stderr.write(
+                    f"[tinyasr] skipped stale growing request bytes={len(data)}\n"
+                )
+                sys.stderr.flush()
+                return {"text": "", "skipped": True}
+        cache_meta: dict[str, Any] = {"mode": "miss"}
+
+        def _infer_raw(infer_path: str) -> dict[str, Any]:
             if use_dual:
                 return manager.transcribe_mixed(
-                    path,
+                    infer_path,
                     CAPTURE_TMP_DIR,
                     plan["base_pack"],
                     plan["base_language"],
@@ -984,9 +1503,131 @@ async def transcribe(
                     plan.get("extra_languages", []),
                     plan.get("mix_english", True),
                 )
-            return manager.transcribe(pack_id, path, restrict_language)
+            if hasattr(manager, "transcribe_result"):
+                raw = manager.transcribe_result(pack_id, infer_path, restrict_language)
+                return raw if isinstance(raw, dict) else {"text": str(raw), "words": None}
+            return {
+                "text": manager.transcribe(pack_id, infer_path, restrict_language),
+                "words": None,
+            }
+
+        def _infer() -> dict[str, Any]:
+            request_started = time.time()
+            if decoded_pcm is not None:
+                entry, exact = prefix_cache.find(decoded_pcm, cache_key)
+                if exact and entry is not None:
+                    cache_meta.clear()
+                    cache_meta.update(
+                        {"mode": "hit", "elapsed": time.time() - request_started}
+                    )
+                    return entry.payload
+                if entry is not None and len(decoded_pcm) > len(entry.pcm):
+                    prev_duration = len(entry.pcm) / BYTES_PER_SECOND
+                    safe_time = prev_duration - PREFIX_SAFE_SUFFIX_SEC
+                    cached_words = _payload_words(entry.payload)
+                    if (
+                        cached_words is not None
+                        and prev_duration >= PREFIX_MIN_PREV_SEC
+                        and safe_time >= 0.25
+                    ):
+                        tail_start_sec = max(0.0, safe_time - PREFIX_CONTEXT_SEC)
+                        start_byte = int(round(tail_start_sec * BYTES_PER_SECOND))
+                        if 0 <= start_byte < len(decoded_pcm):
+                            actual_tail_start = start_byte / BYTES_PER_SECOND
+                            tail_path: str | None = None
+                            try:
+                                tail_path = _write_temp_wav(decoded_pcm[start_byte:])
+                                tail_raw = _infer_raw(tail_path)
+                                tail_payload = _normalize_payload(
+                                    tail_raw, offset=actual_tail_start
+                                )
+                                if _payload_words(tail_payload) is not None:
+                                    merged = _merge_incremental_payload(
+                                        entry.payload, tail_payload, safe_time
+                                    )
+                                    prefix_cache.store(
+                                        decoded_pcm,
+                                        cache_key,
+                                        merged,
+                                        replace_id=entry.id,
+                                    )
+                                    cache_meta.clear()
+                                    cache_meta.update(
+                                        {
+                                            "mode": "incremental",
+                                            "tail_start": actual_tail_start,
+                                            "safe_time": safe_time,
+                                            "elapsed": time.time() - request_started,
+                                        }
+                                    )
+                                    return merged
+                            except ModelLoadError:
+                                raise
+                            except Exception as exc:  # noqa: BLE001 - fall back to full
+                                sys.stderr.write(
+                                    f"[tinyasr] incremental fallback bytes={len(data)}: {exc!r}\n"
+                                )
+                                sys.stderr.flush()
+                            finally:
+                                if tail_path is not None:
+                                    try:
+                                        os.unlink(tail_path)
+                                    except OSError:
+                                        pass
+            raw = _infer_raw(path)
+            payload = _normalize_payload(raw)
+            if decoded_pcm is not None:
+                prefix_cache.store(decoded_pcm, cache_key, payload)
+            cache_meta.clear()
+            cache_meta.update(
+                {"mode": "miss", "elapsed": time.time() - request_started}
+            )
+            return payload
+
+        def _log_result(
+            payload: dict[str, Any],
+            text: str,
+            elapsed: float,
+            meta: dict[str, Any],
+        ) -> None:
+            mode = str(meta.get("mode", "miss"))
+            cache_info = f" cache={mode}"
+            if "tail_start" in meta:
+                cache_info += f" tail_start={float(meta['tail_start']):.2f}"
+            if use_dual:
+                passes = payload.get("passes", {})
+                packs_label = "+".join(payload.get("packs", []))
+                sys.stderr.write(
+                    f"[tinyasr] pack=dual packs={packs_label} lang={language_label} "
+                    f"bytes={len(data)}{cache_info} base={payload.get('baseline')} "
+                    f"passes={passes.get('base_chars', passes.get('fa_chars'))}/{passes.get('english_words', passes.get('enfa_en_words'))} "
+                    f"replacements={len(payload.get('replacements', []))} "
+                    f"gaps={len(payload.get('gaps', []))} "
+                    f"warnings={len(payload.get('warnings', []))} "
+                    f"-> {len(text)} chars in {elapsed:.2f}s\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"[tinyasr] pack={pack_id} lang={restrict_language or 'auto'} "
+                    f"bytes={len(data)}{cache_info} -> {len(text)} chars in {elapsed:.2f}s\n"
+                )
+            sys.stderr.flush()
+
+        if decoded_pcm is not None:
+            hit_entry, hit_exact = prefix_cache.find(decoded_pcm, cache_key)
+            if hit_exact and hit_entry is not None:
+                cache_meta.clear()
+                cache_meta.update({"mode": "hit", "elapsed": 0.0})
+                payload = hit_entry.payload
+                text = str(payload.get("text", "") or "").strip()
+                _log_result(payload, text, time.time() - started, cache_meta)
+                return _format_transcription_response(
+                    payload, response_format, use_dual, language_label
+                )
 
         def _stale() -> bool:
+            if growing_token is not None and growing_tracker.is_stale(growing_token):
+                return True
             return bool(
                 phase == "partial"
                 and session
@@ -998,19 +1639,36 @@ async def transcribe(
             future = inference_scheduler.submit(
                 _infer,
                 priority=1 if phase == "partial" else 0,
-                stale_check=_stale if phase == "partial" else None,
+                stale_check=(
+                    _stale
+                    if (phase == "partial" or growing_token is not None)
+                    else None
+                ),
             )
             try:
-                result = await asyncio.wrap_future(future, loop=asyncio.get_running_loop())
+                payload = await asyncio.wrap_future(
+                    future, loop=asyncio.get_running_loop()
+                )
             except StaleRequest:
-                sys.stderr.write(f"[tinyasr] skipped stale partial session={session} seq={seq}\n")
+                if growing_token is not None and growing_tracker.is_stale(growing_token):
+                    sys.stderr.write(
+                        f"[tinyasr] skipped stale growing request bytes={len(data)}\n"
+                    )
+                else:
+                    sys.stderr.write(
+                        f"[tinyasr] skipped stale partial session={session} seq={seq}\n"
+                    )
                 sys.stderr.flush()
                 return {"text": "", "skipped": True}
-            if use_dual:
-                dual_payload = result
-                text = str(dual_payload.get("text", "") or "").strip()
-            else:
-                text = result
+            if growing_token is not None and growing_tracker.is_stale(growing_token):
+                sys.stderr.write(
+                    f"[tinyasr] skipped stale growing result bytes={len(data)} "
+                    f"cache={cache_meta.get('mode')}\n"
+                )
+                sys.stderr.flush()
+                return {"text": "", "skipped": True}
+            dual_payload = payload if use_dual else None
+            text = str(payload.get("text", "") or "").strip()
             if phase == "partial" and _stale():
                 return {"text": "", "skipped": True}
         except ModelLoadError as exc:
@@ -1023,46 +1681,13 @@ async def transcribe(
             sys.stderr.write(f"[tinyasr] error pack={label}: {exc!r}\n")
             sys.stderr.flush()
             return _error(500, f"transcription failed: {exc}", "server_error")
-        if use_dual and dual_payload is not None:
-            passes = dual_payload.get("passes", {})
-            packs_label = "+".join(dual_payload.get("packs", []))
-            sys.stderr.write(
-                f"[tinyasr] pack=dual packs={packs_label} lang={language_label} bytes={len(data)} "
-                f"base={dual_payload.get('baseline')} "
-                f"passes={passes.get('base_chars', passes.get('fa_chars'))}/{passes.get('english_words', passes.get('enfa_en_words'))} "
-                f"replacements={len(dual_payload.get('replacements', []))} "
-                f"gaps={len(dual_payload.get('gaps', []))} "
-                f"warnings={len(dual_payload.get('warnings', []))} "
-                f"-> {len(text)} chars in {time.time() - started:.2f}s\n"
-            )
-        else:
-            sys.stderr.write(
-                f"[tinyasr] pack={pack_id} lang={restrict_language or 'auto'} bytes={len(data)} "
-                f"-> {len(text)} chars in {time.time() - started:.2f}s\n"
-            )
-        sys.stderr.flush()
-        fmt = (response_format or "json").strip().lower()
-        if fmt == "text":
-            return PlainTextResponse(text)
-        if use_dual and fmt == "verbose_json" and dual_payload is not None:
-            words = dual_payload.get("words", [])
-            duration = round(max((float(w.get("end", 0.0)) for w in words), default=0.0), 3)
-            return {
-                "task": "transcribe",
-                "language": language_label or "mixed",
-                "duration": duration,
-                "text": text,
-                "words": words,
-                "packs": dual_payload.get("packs", []),
-                "baseline": dual_payload.get("baseline"),
-                "passes": dual_payload.get("passes", {}),
-                "gaps": dual_payload.get("gaps", []),
-                "replacements": dual_payload.get("replacements", []),
-                "warnings": dual_payload.get("warnings", []),
-                "elapsed_sec": dual_payload.get("elapsed_sec"),
-            }
-        return {"text": text}
+        _log_result(payload, text, time.time() - started, cache_meta)
+        return _format_transcription_response(
+            payload, response_format, use_dual, language_label
+        )
     finally:
+        if growing_token is not None:
+            growing_tracker.finish(growing_token)
         try:
             os.unlink(path)
         except OSError:
