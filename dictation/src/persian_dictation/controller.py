@@ -36,7 +36,7 @@ ERROR_BAD_RESPONSE = "پاسخ نامعتبر از سرویس تبدیل گفت�
 NOTICE_CONNECTION = "اتصال به سرویس برقرار نیست؛ تلاش مجدد…"
 
 DEFAULT_CHUNK_SEC = 2.0
-DEFAULT_OVERLAP_SEC = 0.2
+DEFAULT_OVERLAP_SEC = 0.6
 SILENCE_SEARCH_SEC = 0.35
 SILENCE_FRAME_BYTES = 640  # 20 ms of 16 kHz mono s16le
 NORM_RE = re.compile(r"[^\w]+", re.UNICODE)
@@ -139,7 +139,7 @@ class DictationController:
         on_update: Callable[[dict], None],
         converter: Any | None = None,
         typing_mode: str = "incremental",
-        partial_interval: float = 1.2,
+        partial_interval: float = 0.8,
         min_partial_audio_sec: float = 0.35,
         max_chunk_sec: float = DEFAULT_CHUNK_SEC,
         overlap_sec: float = DEFAULT_OVERLAP_SEC,

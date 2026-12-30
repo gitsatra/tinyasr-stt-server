@@ -98,7 +98,10 @@ The installer is idempotent and:
    `autostart: true`) only on first install;
    existing values are preserved on reinstall (the hotkey/label are refreshed
    to match the registered GNOME shortcut), and any legacy `glossary.json` is
-   **deleted**.
+   **deleted**. Loading a pre-`config_version: 2` config migrates only the old
+   exact default pair (`partial_interval_sec: 1.2`,
+   `partial_overlap_sec: 0.2`) to `0.8`/`0.6`; custom interval/overlap values
+   are preserved.
 5. Writes `~/.config/systemd/user/persian-dictation.service` and
    `~/.config/autostart/persian-dictation.desktop`, respecting the existing
    `autostart` setting.
@@ -236,15 +239,16 @@ service URLs, no external HTTP libraries, and a clean config directory.
 
 ## Tests
 
-Run from `dictation/` (145 unit tests; offline, does not contact the live
-service on `127.0.0.1:18765`):
+Run from `dictation/` (153 tests: 148 unit tests plus 5 opt-in integration
+tests skipped by default; offline, does not contact the live service on
+`127.0.0.1:18765`):
 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 scripts/privacy_check.py
 ```
 
-The suite has 145 unit tests plus 5 opt-in loopback integration tests (150
+The suite has 148 unit tests plus 5 opt-in loopback integration tests (153
 total when the integration server is enabled).
 Unit tests cover config defaults/atomic persistence/HUD opt-in and chunk
 clamps, client request fields/phase-session-sequence headers/`Skipped`/error

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from persian_dictation.config import (
+    CURRENT_CONFIG_VERSION,
     DEFAULT_CONFIG,
     DEFAULT_HOTKEY,
     DEFAULT_HOTKEY_LABEL,
@@ -100,6 +101,71 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("convert_english", raw)
         self.assertNotIn("glossary", raw)
         self.assertEqual(raw["hotkey"], DEFAULT_HOTKEY)
+
+    # REQ-4 legacy 1.2/0.2 defaults migrate atomically to 0.8/0.6 (version 2)
+    def test_v2_migration_rewrites_legacy_pair_and_keeps_other_keys(self):
+        legacy = {
+            "service_url": "http://127.0.0.1:18765/v1",
+            "model": "tinyasr",
+            "language": "fa",
+            "auto_english": True,
+            "partial_interval_sec": 1.2,
+            "partial_overlap_sec": 0.2,
+            "partial_chunk_sec": 2.0,
+            "show_hud": False,
+            "hotkey": "<Alt>x",
+            "microphone": "alsa_input.test",
+        }
+        self.store.config_path.write_text(json.dumps(legacy), encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertEqual(cfg["config_version"], CURRENT_CONFIG_VERSION)
+        self.assertEqual(cfg["partial_interval_sec"], 0.8)
+        self.assertEqual(cfg["partial_overlap_sec"], 0.6)
+        self.assertEqual(cfg["microphone"], "alsa_input.test")
+        raw = json.loads(self.store.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["config_version"], CURRENT_CONFIG_VERSION)
+        self.assertEqual(raw["partial_interval_sec"], 0.8)
+        self.assertEqual(raw["partial_overlap_sec"], 0.6)
+        self.assertEqual(raw["microphone"], "alsa_input.test")
+        self.assertEqual(
+            sorted(p.name for p in self.dir.iterdir()),
+            ["config.json"],
+        )
+
+    # REQ-4 custom interval/overlap is preserved and only the version is added
+    def test_v2_migration_preserves_custom_partial_tuning(self):
+        for interval, overlap in ((1.5, 0.2), (1.2, 0.45), (2.5, 0.7)):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = ConfigStore(Path(tmp))
+                store.config_path.write_text(
+                    json.dumps({
+                        "partial_interval_sec": interval,
+                        "partial_overlap_sec": overlap,
+                    }),
+                    encoding="utf-8",
+                )
+                cfg = store.load_config()
+                self.assertEqual(cfg["partial_interval_sec"], interval)
+                self.assertEqual(cfg["partial_overlap_sec"], overlap)
+                self.assertEqual(cfg["config_version"], CURRENT_CONFIG_VERSION)
+                raw = json.loads(store.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(raw["config_version"], CURRENT_CONFIG_VERSION)
+                self.assertEqual(raw["partial_interval_sec"], interval)
+                self.assertEqual(raw["partial_overlap_sec"], overlap)
+
+    # REQ-4 explicit v2 values (even equal to old defaults) are never rewritten
+    def test_v2_explicit_legacy_values_are_not_migrated(self):
+        stored = {
+            "config_version": CURRENT_CONFIG_VERSION,
+            "partial_interval_sec": 1.2,
+            "partial_overlap_sec": 0.2,
+        }
+        before = json.dumps(stored, indent=2, sort_keys=True) + "\n"
+        self.store.config_path.write_text(before, encoding="utf-8")
+        cfg = self.store.load_config()
+        self.assertEqual(cfg["partial_interval_sec"], 1.2)
+        self.assertEqual(cfg["partial_overlap_sec"], 0.2)
+        self.assertEqual(self.store.config_path.read_text(encoding="utf-8"), before)
 
     # REQ-4 corrupt config falls back to defaults without touching other files
     def test_corrupt_config_returns_defaults(self):

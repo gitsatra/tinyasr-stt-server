@@ -4,16 +4,18 @@ This module combines two TinyASR packs on the same audio:
 
 * the Persian ``fa`` pack (specialist Persian model, used as baseline and as
   a fallback for segments the bilingual pack omits);
-* the bilingual ``en-fa`` pack restricted to ``en`` for English words, gap
-  fills and crop candidates.
+* the bilingual ``en-fa`` pack used with ``language=['en']`` for the full
+  English pass, and in auto-language mode (``language=None``) to verify gaps,
+  fallbacks and crop candidates.
 
 It uses no user-maintained glossary or manual term list: English detection is
-acoustic (the English pack running with ``language=['en']``). Built-in
-stopword/function-word guards and an optional system English dictionary
-penalty (for example ``/usr/share/dict/words`` or hunspell, when installed)
-reduce false replacements; none of these are user-editable word lists. The
-same merger works for any base language whose TinyASR pack includes base plus
-English (for example ``en-ru-uk``), with optional extra-language passes.
+acoustic (the English pack running with ``language=['en']`` and independent
+auto-language verification crops). Built-in stopword/function-word guards and
+an optional system English dictionary penalty (for example
+``/usr/share/dict/words`` or hunspell, when installed) reduce false
+replacements; none of these are user-editable word lists. The same merger
+works for any base language whose TinyASR pack includes base plus English (for
+example ``en-ru-uk``), with optional extra-language passes.
 
 Algorithm (all local, audio never leaves the machine):
 
@@ -26,14 +28,22 @@ Algorithm (all local, audio never leaves the machine):
    the gap is inserted there.  If no English phrase is found, words from the
    ``fa`` pass that the bilingual baseline omitted are restored as a fallback
    so no speech is silently dropped.
-3. Short audio crops around remaining Persian-script baseline words are run
-   through the ``en-fa`` pack restricted to ``en`` (plain padding 80/200 ms,
+3. General accuracy gating (no domain term list) corroborates English with
+   independent evidence. An all-English fallback is allowed only for
+   substantive content (multiple content tokens or a single
+   technical/acronym/numeric token) and must agree with an auto-language crop.
+   Gap insertions and crop replacements require token support from both the
+   full ``en`` pass and an auto-language crop (Persian-only auto-language
+   pieces are never treated as English). Lone lowercase/function words and
+   unsupported crops are rejected.
+4. Short audio crops around remaining Persian-script baseline words are run
+   through the ``en-fa`` pack in auto-language mode (plain padding 80/200 ms,
    then a 200 ms silence-padded crop).  A candidate is accepted only when its
    rough phonetic similarity to the Persian-script word passes a threshold and
    the Persian word has at least three consonant skeleton letters.  Two
    adjacent Persian words can also be replaced by a two-word English phrase
    (e.g. "pull request") when both words pass the phonetic alignment test.
-4. Original punctuation and word order/timestamps are preserved.
+5. Original punctuation and word order/timestamps are preserved.
 """
 
 from __future__ import annotations
@@ -54,6 +64,21 @@ ENGLISH_THRESHOLD = 0.80
 PAIR_THRESHOLD = 0.60
 MIN_GAP_SEC = 0.45
 MIN_SKELETON = 3
+# Full-pass support must align with the word/crop timestamp. TinyASR word
+# timestamps are coarse, so allow a small acoustic alignment window.
+SUPPORT_TOLERANCE_SEC = 0.45
+EN_FUNCTION_WORDS = frozenset(
+    """a an the and or but if because as of in on at to for with from by about
+    into over after before under above between through during without within
+    along across behind beyond near off out up down again further then once
+    here there when where why how all any both each few more most other some
+    such no nor not only own same than too very can will just don should now
+    is are was were be been being have has had having do does did doing would
+    could might must shall may i me my mine myself you your yours yourself he
+    him his himself she her hers herself it its itself we us our ours ourselves
+    they them their theirs themselves this that these those who whom whose
+    which what while""".split()
+)
 
 FA_STOPWORDS = set(
     """و در به از که این آن را با برای تا بر روی هم می‌شود می‌کند هست است بود شد
@@ -312,6 +337,157 @@ def _word_count(text: str) -> int:
     return len([p for p in re.split(r"\s+", text.strip()) if p])
 
 
+def _raw_tokens(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z0-9]+", text or "")
+
+
+def _token_key(text: str) -> list[str]:
+    return [tok.lower() for tok in _raw_tokens(text)]
+
+
+def _content_token(token: str) -> bool:
+    """Whether one token carries enough information to stand as English.
+
+    This is a generic lexical/shape guard (not a domain word list): digits,
+    acronyms, camelCase/product-shaped names and ordinary words of three or
+    more letters all count; short function words do not.
+    """
+    raw = token or ""
+    letters = re.sub(r"[^A-Za-z]", "", raw)
+    digits = re.sub(r"[^0-9]", "", raw)
+    if digits:
+        return True
+    if not letters:
+        return False
+    if len(letters) >= 2 and letters.isupper():
+        return True
+    if re.search(r"(?<=[a-z])[A-Z]", raw):
+        return True
+    return len(letters) >= 3 and raw.lower() not in EN_FUNCTION_WORDS
+
+
+def _technical_token(token: str) -> bool:
+    """Acronym, product/camelCase or numeric token (generic shape test)."""
+    raw = token or ""
+    letters = re.sub(r"[^A-Za-z]", "", raw)
+    digits = re.sub(r"[^0-9]", "", raw)
+    if digits:
+        return True
+    if len(letters) >= 2 and letters.isupper():
+        return True
+    if re.search(r"(?<=[a-z])[A-Z]", raw):
+        return True
+    return bool(re.search(r"[A-Za-z].*[A-Z]", letters)) and not letters.islower()
+
+
+def _has_content_token(text: str) -> bool:
+    return any(_content_token(tok) for tok in _raw_tokens(text))
+
+
+def _tokens_supported(candidate_text: str, supporting_texts: list[str]) -> bool:
+    """True when candidate tokens are corroborated by supporting pass tokens.
+
+    The full en-fa pass and the auto-language crop pass must agree on the
+    actual English content, not merely on there being some English nearby.
+    A single content token must match exactly.  Longer phrases may differ in
+    one word (for example a model transcribing "read" in the full pass and
+    "ready" on the crop) as long as most content tokens still align in order.
+    """
+    cand = _token_key(candidate_text)
+    if not cand or not _has_content_token(candidate_text):
+        return False
+    support: list[str] = []
+    for text in supporting_texts:
+        support.extend(_token_key(text))
+    if not support:
+        return False
+    # First try an exact contiguous match (normal case).
+    n = len(cand)
+    for i in range(0, len(support) - n + 1):
+        if support[i : i + n] == cand:
+            return True
+    # Corroborate content tokens in order, tolerating one variant word in a
+    # longer phrase while never accepting an unrelated single word.
+    raw_content = [tok for tok in _raw_tokens(candidate_text) if _content_token(tok)]
+    content = [tok.lower() for tok in raw_content]
+    if not content:
+        return False
+    if len(content) <= 2:
+        # Short candidates (one/two content tokens) need exact token support.
+        pos = 0
+        for token in cand:
+            try:
+                pos = support.index(token, pos) + 1
+            except ValueError:
+                return False
+        return True
+    pos = 0
+    matched = 0
+    for token in content:
+        try:
+            pos = support.index(token, pos) + 1
+            matched += 1
+        except ValueError:
+            continue
+    return matched >= 2 and matched / len(content) >= 0.70
+
+
+def _english_supported(
+    candidate_text: str,
+    target_start: float,
+    target_end: float,
+    en_words: list[DualWord],
+    *,
+    tolerance: float = SUPPORT_TOLERANCE_SEC,
+) -> bool:
+    if not candidate_text or not _has_content_token(candidate_text):
+        return False
+    nearby = [
+        w
+        for w in en_words or []
+        if w.end >= target_start - tolerance and w.start <= target_end + tolerance
+    ]
+    if not nearby:
+        return False
+    nearby.sort(key=lambda w: (w.start, w.end))
+    return _tokens_supported(candidate_text, [w.text for w in nearby])
+
+
+def _nearby_en_words(
+    target_start: float,
+    target_end: float,
+    en_words: list[DualWord] | None,
+    *,
+    tolerance: float = SUPPORT_TOLERANCE_SEC,
+) -> list[DualWord]:
+    if not en_words:
+        return []
+    return [
+        w
+        for w in en_words
+        if w.end >= target_start - tolerance and w.start <= target_end + tolerance
+    ]
+
+
+def _english_baseline_content_ok(en_words: list[DualWord]) -> bool:
+    """Bias to the base language when the base pass produced no words.
+
+    English-only fallback is allowed for coherent content (two or more content
+    tokens, or a single technical/acronym/numeric token).  A lone ordinary
+    lowercase word is not enough evidence to turn a base-language utterance
+    into English.
+    """
+    tokens = []
+    for w in en_words or []:
+        tokens.extend(_raw_tokens(w.text))
+    content = [t for t in tokens if _content_token(t)]
+    if not content:
+        return False
+    if len(content) >= 2:
+        return True
+    return _technical_token(content[0])
+
+
 def _apply_punct(candidate: str, original: str) -> str:
     candidate = candidate.strip()
     orig_p = _trailing_punct(original)
@@ -384,17 +560,53 @@ def _as_dual_words(result: Any, source: str = "baseline") -> list[DualWord]:
     return words
 
 
+def _as_auto_en_words(result: Any, source: str = "crop-en") -> list[DualWord]:
+    """Extract only English-language pieces from an auto-language result.
+
+    The bilingual ``en-fa`` model is asked without a forced language for
+    gap/crop verification.  If it chooses Persian for a crop, that Persian
+    piece is deliberately not turned into an English candidate.  Results from
+    lightweight test doubles that do not expose ``pieces`` keep all words.
+    """
+    pieces = getattr(result, "pieces", None)
+    if not pieces:
+        return _as_dual_words(result, source)
+    words: list[DualWord] = []
+    for piece in pieces:
+        language = str(getattr(piece, "language", "") or "").lower()
+        if language and language != "en":
+            continue
+        for raw in getattr(piece, "words", ()) or ():
+            words.append(
+                DualWord(
+                    text=str(getattr(raw, "text", "") or ""),
+                    start=float(getattr(raw, "start", 0.0) or 0.0),
+                    end=float(getattr(raw, "end", 0.0) or 0.0),
+                    join=bool(getattr(raw, "join", False)),
+                    source=source,
+                )
+            )
+    return words
+
+
 def _is_substantial_en(seq: list[DualWord]) -> bool:
     if not seq:
         return False
     joined = " ".join(w.text for w in seq)
-    letters = re.sub(r"[^A-Za-z]", "", joined)
-    if len(letters) < 4:
+    if not _has_content_token(joined):
         return False
+    alnum = re.sub(r"[^A-Za-z0-9]", "", joined)
     if len(seq) >= 2:
-        return True
+        return len(alnum) >= 4
     only = _core(seq[0].text)
-    return len(only) >= 4 and (seq[0].end - seq[0].start) >= 0.12
+    if not only:
+        return False
+    # A single acronym/product/numeric token is substantive even when its
+    # TinyASR word interval is very short (for example "ADS" or "4.1").
+    if _technical_token(only):
+        return len(re.sub(r"[^A-Za-z0-9]", "", only)) >= 2
+    letters = re.sub(r"[^A-Za-z]", "", only)
+    return len(letters) >= 4 and (seq[0].end - seq[0].start) >= 0.12
 
 
 class DualTranscriber:
@@ -543,21 +755,58 @@ class DualTranscriber:
         passes["fa_chars"] = passes["base_chars"]
         passes["enfa_en_words"] = passes["english_words"]
 
+        pcm: bytes | None = None
+        total = 0.0
+        pcm_checked = False
+
+        def _ensure_pcm() -> bytes | None:
+            nonlocal pcm, total, pcm_checked
+            if not pcm_checked:
+                pcm_checked = True
+                try:
+                    pcm = _load_pcm(path)
+                    total = len(pcm) / BYTES_PER_SECOND
+                except Exception:
+                    pcm = None
+                    total = max((w.end for w in en_words), default=0.0)
+            return pcm
+
         baseline_source = base_source
         if fa_words:
             baseline = [replace(w, source="baseline") for w in fa_words]
-        else:
+        elif en_words and self._english_baseline_ok(
+            en_words,
+            enfa_model if enfa_ok else None,
+            _ensure_pcm(),
+            total,
+            tmp_path,
+        ):
             baseline_source = "base:en"
             baseline = [replace(w, source="gap-en") for w in en_words]
+        else:
+            baseline_source = "base:en"
+            baseline = []
 
         # -- step 2: gaps between baseline words ---------------------------
         result: list[DualWord] = []
         prev_end = 0.0
         fallback_words = fa_words + extra_words
         gap_source = "multi" if extra_words else baseline_source
+        gap_model = enfa_model if enfa_ok else None
+        if en_words and baseline and baseline_source != "base:en":
+            _ensure_pcm()
         if baseline:
             leading = self._gap_words(
-                0.0, baseline[0].start, en_words, fallback_words, gap_source, baseline
+                0.0,
+                baseline[0].start,
+                en_words,
+                fallback_words,
+                gap_source,
+                baseline,
+                en_model=gap_model,
+                pcm=pcm,
+                total=total,
+                tmp_path=tmp_path,
             )
             for item in leading:
                 result.append(item)
@@ -573,7 +822,16 @@ class DualTranscriber:
             gap_start, gap_end = prev_end, word.start
             if idx > 0 and gap_end - gap_start >= MIN_GAP_SEC:
                 inserted = self._gap_words(
-                    gap_start, gap_end, en_words, fallback_words, gap_source, baseline
+                    gap_start,
+                    gap_end,
+                    en_words,
+                    fallback_words,
+                    gap_source,
+                    baseline,
+                    en_model=gap_model,
+                    pcm=pcm,
+                    total=total,
+                    tmp_path=tmp_path,
                 )
                 for item in inserted:
                     result.append(item)
@@ -589,17 +847,23 @@ class DualTranscriber:
             prev_end = max(prev_end, word.end)
 
         # Trailing English phrase after the last base word.
-        pcm: bytes | None = None
-        total = 0.0
         if en_words and baseline and baseline_source != "base:en":
-            try:
-                pcm = _load_pcm(path)
-                total = len(pcm) / BYTES_PER_SECOND
-            except Exception:
-                total = max((w.end for w in en_words), default=prev_end)
-            if total - prev_end >= MIN_GAP_SEC:
+            _ensure_pcm()
+            trailing_total = total if pcm is not None else max(
+                (w.end for w in en_words), default=prev_end
+            )
+            if trailing_total - prev_end >= MIN_GAP_SEC:
                 trailing = self._gap_words(
-                    prev_end, total, en_words, [], gap_source, baseline
+                    prev_end,
+                    trailing_total,
+                    en_words,
+                    [],
+                    gap_source,
+                    baseline,
+                    en_model=gap_model,
+                    pcm=pcm,
+                    total=total,
+                    tmp_path=tmp_path,
                 )
                 for item in trailing:
                     if result and result[-1].source == "gap-en":
@@ -616,7 +880,7 @@ class DualTranscriber:
 
         # -- steps 3/4: crop refinement ------------------------------------
         needs_refinement = False
-        if enfa_model is not None and enfa_ok and result:
+        if enfa_model is not None and enfa_ok and en_words and result:
             for idx, word in enumerate(result):
                 if self._eligible(word):
                     needs_refinement = True
@@ -633,11 +897,18 @@ class DualTranscriber:
                         break
         if needs_refinement:
             if pcm is None:
-                pcm = _load_pcm(path)
-                total = len(pcm) / BYTES_PER_SECOND
-            result = self._refine_words(
-                result, pcm, total, enfa_model, tmp_path, replacements, debug
-            )
+                _ensure_pcm()
+            if pcm is not None:
+                result = self._refine_words(
+                    result,
+                    pcm,
+                    total,
+                    enfa_model,
+                    tmp_path,
+                    replacements,
+                    debug,
+                    en_words=en_words,
+                )
         pcm = pcm or b""
 
         text = _words_to_text(result)
@@ -665,6 +936,91 @@ class DualTranscriber:
             "elapsed_sec": elapsed,
         }
 
+    # -- English evidence checks ------------------------------------------
+    def _english_baseline_ok(
+        self,
+        en_words: list[DualWord],
+        en_model: Any | None,
+        pcm: bytes | None,
+        total: float,
+        tmp_path: Path | None,
+    ) -> bool:
+        """Gate an all-English fallback when the base pass found no words."""
+        if not _english_baseline_content_ok(en_words):
+            return False
+        if en_model is None or not pcm or total <= 0 or tmp_path is None:
+            return True
+        first = min(w.start for w in en_words)
+        last = max(w.end for w in en_words)
+        a = max(0.0, first - 0.15)
+        b = min(total, max(last, first + 0.20) + 0.15)
+        if b - a < 0.25:
+            center = (a + b) / 2.0
+            a = max(0.0, min(a, center - 0.125))
+            b = min(total, max(b, center + 0.125))
+        if b - a < 0.12:
+            return False
+        raw = pcm[int(a * SAMPLE_RATE) * 2 : int(b * SAMPLE_RATE) * 2]
+        if not raw:
+            return False
+        try:
+            _write_wav(tmp_path, raw)
+            result = en_model.transcribe(tmp_path, language=None)
+        except Exception:
+            return False
+        auto_words = self._absolute(
+            _as_auto_en_words(result, "auto-en"), a, 0.0
+        )
+        if not auto_words:
+            return False
+        joined = " ".join(w.text for w in en_words)
+        return _tokens_supported(joined, [w.text for w in auto_words])
+
+    def _verify_gap_english(
+        self,
+        inside_en: list[DualWord],
+        en_model: Any | None,
+        pcm: bytes | None,
+        total: float,
+        tmp_path: Path | None,
+    ) -> bool:
+        """Corroborate gap candidates with an independent auto-language crop."""
+        joined = " ".join(w.text for w in inside_en)
+        if not _tokens_supported(joined, [joined]):
+            return False
+        if en_model is None or not pcm or total <= 0 or tmp_path is None:
+            return True
+        first = min(w.start for w in inside_en)
+        last = max(w.end for w in inside_en)
+        a = max(0.0, first - 0.15)
+        b = min(total, max(last, first + 0.20) + 0.15)
+        if b - a < 0.30:
+            center = (a + b) / 2.0
+            a = max(0.0, min(a, center - 0.15))
+            b = min(total, max(b, center + 0.15))
+        if b - a < 0.12:
+            return False
+        raw = pcm[int(a * SAMPLE_RATE) * 2 : int(b * SAMPLE_RATE) * 2]
+        if not raw:
+            return False
+        try:
+            _write_wav(tmp_path, raw)
+            result = en_model.transcribe(tmp_path, language=None)
+        except Exception:
+            return False
+        auto_words = self._absolute(
+            _as_auto_en_words(result, "gap-en"), a, 0.0
+        )
+        nearby = [
+            w
+            for w in auto_words
+            if w.end >= first - SUPPORT_TOLERANCE_SEC
+            and w.start <= last + SUPPORT_TOLERANCE_SEC
+        ]
+        if not nearby:
+            return False
+        return _tokens_supported(joined, [w.text for w in nearby])
+
     # -- gap insertion ----------------------------------------------------
     def _gap_words(
         self,
@@ -674,6 +1030,11 @@ class DualTranscriber:
         fa_words: list[DualWord],
         baseline_source: str,
         baseline: list[DualWord],
+        *,
+        en_model: Any | None = None,
+        pcm: bytes | None = None,
+        total: float = 0.0,
+        tmp_path: Path | None = None,
     ) -> list[DualWord]:
         inside_en = [
             w
@@ -684,7 +1045,8 @@ class DualTranscriber:
             and w.end <= gap_end + 0.05
         ]
         if inside_en and _is_substantial_en(inside_en):
-            return [replace(w, source="gap-en") for w in inside_en]
+            if self._verify_gap_english(inside_en, en_model, pcm, total, tmp_path):
+                return [replace(w, source="gap-en") for w in inside_en]
         if baseline_source != "fa" and fa_words:
             inside_fa = []
             for w in fa_words:
@@ -715,6 +1077,8 @@ class DualTranscriber:
         tmp_path: Path,
         replacements: list[dict[str, Any]],
         debug: bool,
+        *,
+        en_words: list[DualWord] | None = None,
     ) -> list[DualWord]:
         out: list[DualWord] = []
         i = 0
@@ -723,7 +1087,9 @@ class DualTranscriber:
             # Pair pass first: two adjacent Persian words -> two-word English phrase.
             if i + 1 < len(words):
                 nxt = words[i + 1]
-                pair = self._try_pair(word, nxt, pcm, total, en_model, tmp_path)
+                pair = self._try_pair(
+                    word, nxt, pcm, total, en_model, tmp_path, en_words=en_words
+                )
                 if pair is not None:
                     merged, score, detail = pair
                     out.append(merged)
@@ -731,7 +1097,9 @@ class DualTranscriber:
                     i += 2
                     continue
             if self._eligible(word):
-                repl = self._try_word(word, pcm, total, en_model, tmp_path)
+                repl = self._try_word(
+                    word, pcm, total, en_model, tmp_path, en_words=en_words
+                )
                 if repl is not None:
                     new_word, score, detail = repl
                     out.append(new_word)
@@ -794,9 +1162,28 @@ class DualTranscriber:
         res = en_model.transcribe(tmp_path, language=["en"])
         return _as_dual_words(res, "crop-en")
 
+    def _transcribe_crop_auto(
+        self, en_model: Any, tmp_path: Path, pcm: bytes
+    ) -> list[DualWord]:
+        """Auto-language crop check: Persian crops are not forced to English."""
+        _write_wav(tmp_path, pcm)
+        res = en_model.transcribe(tmp_path, language=None)
+        return _as_auto_en_words(res, "crop-en")
+
     def _try_word(
-        self, word: DualWord, pcm: bytes, total: float, en_model: Any, tmp_path: Path
+        self,
+        word: DualWord,
+        pcm: bytes,
+        total: float,
+        en_model: Any,
+        tmp_path: Path,
+        *,
+        en_words: list[DualWord] | None = None,
     ) -> tuple[DualWord, float, dict[str, Any]] | None:
+        if en_words is not None and not _nearby_en_words(
+            word.start, word.end, en_words
+        ):
+            return None
         core = _core(word.text)
         best_choice: tuple[str, float, float, float] | None = None
         for pad, silence in self._strategies():
@@ -805,7 +1192,7 @@ class DualTranscriber:
                 continue
             raw, crop_start, crop_end = crop
             try:
-                cands = self._transcribe_crop(en_model, tmp_path, raw)
+                cands = self._transcribe_crop_auto(en_model, tmp_path, raw)
             except Exception:
                 continue
             best = self._pick_candidate(core, word.start, word.end, cands, crop_start, silence)
@@ -813,6 +1200,10 @@ class DualTranscriber:
                 continue
             text, score, seq = best
             if score < self.threshold:
+                continue
+            if en_words is not None and not _english_supported(
+                text, word.start, word.end, en_words
+            ):
                 continue
             if best_choice is None or score > best_choice[1]:
                 best_choice = (text, score, pad, silence)
@@ -848,8 +1239,14 @@ class DualTranscriber:
         total: float,
         en_model: Any,
         tmp_path: Path,
+        *,
+        en_words: list[DualWord] | None = None,
     ) -> tuple[DualWord, float, dict[str, Any]] | None:
         if first.source == "gap-en" or second.source == "gap-en":
+            return None
+        if en_words is not None and not _nearby_en_words(
+            first.start, second.end, en_words
+        ):
             return None
         if not (has_base_script(first.text) and has_base_script(second.text)):
             return None
@@ -878,7 +1275,7 @@ class DualTranscriber:
                 pad_pcm = b"\x00\x00" * int(silence * SAMPLE_RATE)
                 raw = pad_pcm + raw + pad_pcm
             try:
-                cands = self._transcribe_crop(en_model, tmp_path, raw)
+                cands = self._transcribe_crop_auto(en_model, tmp_path, raw)
             except Exception:
                 continue
             best_pair = self._pick_pair(c1, c2, first.start, second.end, cands, a, silence)
@@ -886,6 +1283,10 @@ class DualTranscriber:
                 continue
             text, score, seq = best_pair
             if score < self.pair_threshold:
+                continue
+            if en_words is not None and not _english_supported(
+                text, first.start, second.end, en_words
+            ):
                 continue
             if best_choice is None or score > best_choice[1]:
                 best_choice = (text, score, pad, silence)

@@ -167,6 +167,238 @@ class FakeWord:
         self.join = join
 
 
+class FakePiece:
+    def __init__(self, language, words):
+        self.language = language
+        self.words = words
+
+
+class PieceResult:
+    """Result with language-tagged pieces, mirroring tinyasr.Result."""
+
+    def __init__(self, pieces):
+        self.pieces = pieces
+        self.words = [w for p in pieces for w in p.words]
+        self.text = " ".join(w.text for w in self.words)
+
+
+def _write_silence_wav(path, seconds=4.0):
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(dl.SAMPLE_RATE)
+        handle.writeframes(b"\x00\x00" * int(dl.SAMPLE_RATE * seconds))
+
+
+def _wav_seconds(path):
+    with wave.open(str(path), "rb") as handle:
+        return handle.getnframes() / float(handle.getframerate())
+
+
+class AccuracyGatingTests(unittest.TestCase):
+    """General dual-pass/auto-crop gating regressions (no domain term lists)."""
+
+    def _run(self, fa_result, en_model, *, wav_seconds=4.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "audio.wav"
+            _write_silence_wav(audio, wav_seconds)
+            out = dl.DualTranscriber().transcribe(
+                audio,
+                fa_model=FakeModel(fa_result),
+                enfa_model=en_model,
+                work_dir=root / "work",
+            )
+        return out
+
+    class _EnModel:
+        """Forced full pass + auto-language crop verification; distinct results."""
+
+        def __init__(self, full_result, auto_result):
+            self.full_result = full_result
+            self.auto_result = auto_result
+            self.forced_calls = 0
+            self.auto_calls = 0
+
+        def transcribe(self, path, language=None):
+            if language == ["en"]:
+                self.forced_calls += 1
+                return self.full_result
+            self.auto_calls += 1
+            return self.auto_result
+
+    def test_crop_replacement_requires_full_pass_token_support(self):
+        fa = FakeResult("سوپرمارکت", [FakeWord("سوپرمارکت", 1.0, 1.4)])
+        crop = PieceResult([FakePiece("en", [FakeWord("Supermarket", 0.05, 0.45)])])
+        # Full English pass hears different English speech at the same time:
+        # the crop match must not replace the Persian word on phonics alone.
+        en_model = self._EnModel(
+            FakeResult("hello there", [FakeWord("hello", 1.0, 1.2), FakeWord("there", 1.2, 1.4)]),
+            crop,
+        )
+        out = self._run(fa, en_model)
+        self.assertEqual(out["text"], "سوپرمارکت")
+        self.assertEqual(out["replacements"], [])
+
+    def test_crop_replacement_accepts_full_pass_supported_english(self):
+        fa = FakeResult("سوپرمارکت", [FakeWord("سوپرمارکت", 1.0, 1.4)])
+        crop = PieceResult([FakePiece("en", [FakeWord("Supermarket", 0.05, 0.45)])])
+        en_model = self._EnModel(
+            FakeResult("Supermarket", [FakeWord("Supermarket", 1.0, 1.4)]), crop
+        )
+        out = self._run(fa, en_model)
+        self.assertIn("Supermarket", out["text"])
+        self.assertEqual(len(out["replacements"]), 1)
+
+    def test_auto_crop_persian_piece_is_not_an_english_candidate(self):
+        fa = FakeResult("سوپرمارکت", [FakeWord("سوپرمارکت", 1.0, 1.4)])
+        crop = PieceResult([FakePiece("fa", [FakeWord("سوپرمارکت", 0.05, 0.45)])])
+        en_model = self._EnModel(
+            FakeResult("Supermarket", [FakeWord("Supermarket", 1.0, 1.4)]), crop
+        )
+        out = self._run(fa, en_model)
+        self.assertEqual(out["text"], "سوپرمارکت")
+        self.assertEqual(out["replacements"], [])
+
+    def test_gap_candidate_is_rejected_when_auto_crop_disagrees(self):
+        fa = FakeResult("سلام دنیا", [FakeWord("سلام", 0.1, 0.3), FakeWord("دنیا", 2.5, 2.8)])
+        # A lone ordinary lowercase word in a gap is not corroborated by the
+        # auto-language crop (which hears Persian), so it must be dropped.
+        crop = PieceResult([FakePiece("fa", [FakeWord("سلام", 0.15, 0.35)])])
+        en_model = self._EnModel(
+            FakeResult("hello", [FakeWord("hello", 1.0, 1.2)]), crop
+        )
+        out = self._run(fa, en_model)
+        self.assertEqual(out["text"], "سلام دنیا")
+        self.assertEqual(out["gaps"], [])
+
+    def test_gap_technical_token_is_inserted_when_auto_crop_agrees(self):
+        fa = FakeResult("ما استفاده", [FakeWord("ما", 0.2, 0.4), FakeWord("استفاده", 2.6, 2.8)])
+        crop = PieceResult([FakePiece("en", [FakeWord("ADS", 0.15, 0.35)])])
+        en_model = self._EnModel(
+            FakeResult("ADS", [FakeWord("ADS", 1.0, 1.2)]), crop
+        )
+        out = self._run(fa, en_model)
+        self.assertIn("ADS", out["text"])
+        self.assertEqual([g["text"] for g in out["gaps"]], ["ADS"])
+
+    def test_baseline_fallback_rejects_lone_ordinary_lowercase_word(self):
+        fa = FakeResult("", [])
+        en_model = self._EnModel(
+            FakeResult("hello", [FakeWord("hello", 0.4, 0.7)]),
+            PieceResult([FakePiece("en", [FakeWord("hello", 0.15, 0.45)])]),
+        )
+        out = self._run(fa, en_model)
+        self.assertEqual(out["text"], "")
+        self.assertEqual(out["baseline"], "base:en")
+        self.assertEqual(en_model.auto_calls, 0)
+
+    def test_baseline_fallback_keeps_technical_and_multiword_english(self):
+        fa = FakeResult("", [])
+        words = [
+            FakeWord("DeepSeek", 0.4, 0.55),
+            FakeWord("4.1", 0.6, 0.75),
+            FakeWord("Flash", 0.8, 0.95),
+        ]
+        auto = PieceResult(
+            [
+                FakePiece(
+                    "en",
+                    [
+                        FakeWord("DeepSeek", 0.15, 0.30),
+                        FakeWord("4.1", 0.35, 0.50),
+                        FakeWord("Flash", 0.55, 0.70),
+                    ],
+                )
+            ]
+        )
+        en_model = self._EnModel(FakeResult("DeepSeek 4.1 Flash", words), auto)
+        out = self._run(fa, en_model)
+        self.assertEqual(out["text"], "DeepSeek 4.1 Flash")
+        self.assertEqual(out["baseline"], "base:en")
+
+    def test_baseline_fallback_allows_one_word_asr_variation(self):
+        fa = FakeResult("", [])
+        words = [
+            FakeWord("Version", 0.4, 0.6),
+            FakeWord("4.1", 0.65, 0.85),
+            FakeWord("is", 0.9, 0.95),
+            FakeWord("read", 1.0, 1.15),
+            FakeWord("in", 1.2, 1.25),
+            FakeWord("2026.", 1.3, 1.8),
+        ]
+        auto = PieceResult(
+            [
+                FakePiece(
+                    "en",
+                    [
+                        FakeWord("Version", 0.05, 0.25),
+                        FakeWord("4.1", 0.30, 0.50),
+                        FakeWord("is", 0.55, 0.60),
+                        FakeWord("ready", 0.65, 0.85),
+                        FakeWord("in", 0.90, 0.95),
+                        FakeWord("2026.", 1.00, 1.50),
+                    ],
+                )
+            ]
+        )
+        en_model = self._EnModel(FakeResult("Version 4.1 is read in 2026.", words), auto)
+        out = self._run(fa, en_model, wav_seconds=2.0)
+        self.assertEqual(out["text"], "Version 4.1 is read in 2026.")
+        self.assertEqual(out["baseline"], "base:en")
+
+    def test_gap_phrase_allows_one_word_asr_variation(self):
+        fa = FakeResult("ما استفاده", [FakeWord("ما", 0.2, 0.4), FakeWord("استفاده", 3.4, 3.6)])
+        en_words = [
+            FakeWord("Version", 1.0, 1.2),
+            FakeWord("4.1", 1.25, 1.45),
+            FakeWord("is", 1.5, 1.55),
+            FakeWord("read", 1.6, 1.75),
+            FakeWord("in", 1.8, 1.85),
+            FakeWord("2026.", 1.9, 2.4),
+        ]
+        auto = PieceResult(
+            [
+                FakePiece(
+                    "en",
+                    [
+                        FakeWord("Version", 0.1, 0.3),
+                        FakeWord("4.1", 0.35, 0.55),
+                        FakeWord("is", 0.6, 0.65),
+                        FakeWord("ready", 0.7, 0.9),
+                        FakeWord("in", 0.95, 1.0),
+                        FakeWord("2026.", 1.05, 1.55),
+                    ],
+                )
+            ]
+        )
+        en_model = self._EnModel(FakeResult("Version 4.1 is read in 2026.", en_words), auto)
+        out = self._run(fa, en_model, wav_seconds=4.0)
+        self.assertIn("Version 4.1 is read in 2026.", out["text"])
+        self.assertEqual(
+            " ".join(g["text"] for g in out["gaps"]),
+            "Version 4.1 is read in 2026.",
+        )
+
+    def test_baseline_fallback_requires_auto_crop_agreement(self):
+        fa = FakeResult("", [])
+        en_words = [
+            FakeWord("And", 0.4, 0.45),
+            FakeWord("so", 0.55, 0.60),
+            FakeWord("my", 0.70, 0.75),
+            FakeWord("fellow", 0.85, 1.0),
+            FakeWord("Americans", 1.1, 1.4),
+        ]
+        # Full English pass hears English, but the auto crop hears Persian.
+        auto = PieceResult([FakePiece("fa", [FakeWord("سلام", 0.2, 0.8)])])
+        en_model = self._EnModel(
+            FakeResult("And so my fellow Americans", en_words), auto
+        )
+        out = self._run(fa, en_model, wav_seconds=2.0)
+        self.assertEqual(out["text"], "")
+        self.assertEqual(out["baseline"], "base:en")
+
+
 class TranscribeFlowTests(unittest.TestCase):
     def test_independent_packs_run_concurrently(self):
         barrier = threading.Barrier(2, timeout=2.0)

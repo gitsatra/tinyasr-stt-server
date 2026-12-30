@@ -21,8 +21,10 @@ DEFAULT_TRIGGER_MODE = "hold"
 DEFAULT_TYPING_MODE = "incremental"
 VALID_TRIGGER_MODES = ("hold", "toggle")
 VALID_TYPING_MODES = ("incremental", "paste")
+CURRENT_CONFIG_VERSION = 2
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "config_version": CURRENT_CONFIG_VERSION,
     "service_url": DEFAULT_SERVICE_URL,
     "model": "tinyasr",
     "language": "fa",
@@ -153,6 +155,28 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, value in raw.items():
         if key in DEFAULT_CONFIG and key not in OBSOLETE_KEYS:
             cfg[key] = value
+    # Version 2 relaxed partial interval/overlap defaults from 1.2/0.2 to
+    # 0.8/0.6.  Migrate only the unversioned exact legacy default pair; any
+    # custom tuning is preserved, and explicit values in a v2 config are kept.
+    try:
+        raw_version = float(raw.get("config_version", 1))
+    except (TypeError, ValueError):
+        raw_version = 1
+    if raw_version < CURRENT_CONFIG_VERSION:
+        try:
+            legacy_interval = float(raw.get("partial_interval_sec", 1.2)) == 1.2
+            legacy_overlap = float(raw.get("partial_overlap_sec", 0.2)) == 0.2
+        except (TypeError, ValueError):
+            legacy_interval = legacy_overlap = False
+        if (
+            "partial_interval_sec" in raw
+            and "partial_overlap_sec" in raw
+            and legacy_interval
+            and legacy_overlap
+        ):
+            cfg["partial_interval_sec"] = DEFAULT_CONFIG["partial_interval_sec"]
+            cfg["partial_overlap_sec"] = DEFAULT_CONFIG["partial_overlap_sec"]
+    cfg["config_version"] = CURRENT_CONFIG_VERSION
     # Old releases shipped a placeholder shortcut; move to the owner-requested Alt+X.
     if cfg.get("hotkey") == "<Control><Alt>d" and raw.get("hotkey_label", "Ctrl+Alt+D") in {
         None,
@@ -177,12 +201,12 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not cfg.get("hotkey_label"):
         cfg["hotkey_label"] = DEFAULT_HOTKEY_LABEL
     for key, default, low, high in (
-        ("partial_interval_sec", 1.2, 0.2, 30.0),
+        ("partial_interval_sec", DEFAULT_CONFIG["partial_interval_sec"], 0.2, 30.0),
         ("partial_timeout_sec", 15.0, 1.0, 120.0),
         ("final_timeout_sec", 60.0, 2.0, 300.0),
         ("min_partial_audio_sec", 0.35, 0.05, 10.0),
         ("partial_chunk_sec", 2.0, 0.4, 10.0),
-        ("partial_overlap_sec", 0.2, 0.0, 1.0),
+        ("partial_overlap_sec", DEFAULT_CONFIG["partial_overlap_sec"], 0.0, 1.0),
     ):
         try:
             val = float(cfg.get(key, default))
@@ -203,7 +227,21 @@ class ConfigStore:
 
     def load_config(self) -> dict[str, Any]:
         raw = _read_json(self.config_path)
-        return normalize_config(raw if isinstance(raw, dict) else {})
+        if not isinstance(raw, dict):
+            return normalize_config({})
+        cfg = normalize_config(raw)
+        try:
+            raw_version = int(raw.get("config_version", 0))
+        except (TypeError, ValueError):
+            raw_version = 0
+        if raw_version < CURRENT_CONFIG_VERSION:
+            # Persist migrated defaults/version atomically.  Failure to write
+            # (for example a read-only directory) must not prevent startup.
+            try:
+                self.save_config(cfg)
+            except OSError:
+                pass
+        return cfg
 
     def save_config(self, cfg: dict[str, Any]) -> None:
         atomic_write_json(self.config_path, normalize_config(cfg))

@@ -21,7 +21,7 @@ the 38 recognizer packs in its pinned catalog.
   dictation settings window, with installed/loaded state and progress, and
   can be downloaded through `POST /v1/languages/{pack}/download`.
 - **Incremental streaming for long dictations**: the dictation app sends only
-  newly captured audio in bounded chunks (default max 2.0 s, with 0.2 s overlap
+  newly captured audio in bounded chunks (default max 2.0 s, with 0.6 s overlap
   only across cuts that did not land on a quiet frame) and the final request
   carries only the small unprocessed tail. Already-committed audio is never
   re-sent. On the server, one dedicated inference worker runs final requests
@@ -308,6 +308,14 @@ is used for the English pass. Mixed requests use `verbose_json` fields for
 diagnostics; native single-pack requests return the same `{"text":...}` shape
 as before.
 
+Accuracy is gated by independent acoustic evidence, still with no domain
+term list. An all-English fallback when the base pass heard no words requires
+substantive content (multiple content tokens or one technical/acronym/numeric
+token) and agreement with an auto-language crop of the bilingual pack. Gap
+insertions and crop replacements must be supported by both the full `en` pass
+and an auto-language crop; a Persian-only auto-language crop is never used as
+an English candidate, and lone lowercase/function words are rejected.
+
 Error responses use `{"error":{"message":"...","type":"..."}}`:
 `400` validation/unsupported language or `mix_english`, `404` unknown
 language pack, `409` download attempted offline, `503` model unavailable
@@ -416,7 +424,7 @@ another language"**. The manual glossary UI and file are removed; existing
 ## Tests and verification
 
 Server tests are offline (fake model manager, no network, no live port
-required; 71 tests):
+required; 81 tests):
 
 ```sh
 ~/.local/share/tinyasr/venv/bin/python -m unittest \
@@ -424,7 +432,7 @@ required; 71 tests):
   tests.test_server_growing -v
 ```
 
-Dictation unit tests (145 tests run, 5 opt-in integration tests skipped;
+Dictation unit tests (153 tests, 5 opt-in integration tests skipped;
 no network, never contacts the live port 18765):
 
 ```sh
@@ -471,7 +479,7 @@ not benchmarked. The old baseline is the pre-change controller/server code.
 
 The new upload total stays close to the recorded audio (7.32 MB for 240 s)
 instead of growing quadratically; partials stay bounded at 2.0 s plus the
-0.2 s overlap. Request counts in the simulation were the same (8/24/47/97/197
+at most 0.6 s overlap. Request counts in the simulation were the same (8/24/47/97/197
 partials plus one final), so the saving is payload, not skipped updates.
 
 Isolated single-request server timings on the same synthetic speech:
@@ -589,6 +597,70 @@ was not benchmarked and received no synthetic traffic.
   owner's real-mic Alt+X test on the live service is the authoritative
   quality and speed check.
 
+#### Final gating, thread-sweep and headless dictation rerun
+
+Rerun after the accuracy-gating fix on the same isolated harnesses (source
+tree `dual_language.py`, never the live `127.0.0.1:18765` service, no synthetic
+traffic sent there):
+
+Server thread sweep (`TINYASR_PRELOAD=1`, `TINYASR_OFFLINE=1`, fresh-session
+dictation headers, 8 samples per chunk size; long mixed `fa1`/`jfk` fixture
+loops):
+
+| Threads | 1.0 s partial p50/p95 | 1.5 s partial p50/p95 | 2.0 s partial p50/p95 | 60 s long | 120 s long | RSS after long / host threads |
+|---|---|---|---|---|---|---|
+| 4 | 59.8 / 65.8 ms | 71.2 / 87.0 ms | 86.5 / 101.6 ms | 3.351 s | 7.515 s | 388 MB / 9 |
+| 6 | 64.0 / 76.7 ms | 81.1 / 96.1 ms | 120.7 / 130.6 ms | 3.054 s | 5.901 s | 461 MB / 13 |
+| 8 | 60.9 / 77.4 ms | 79.5 / 90.6 ms | 102.0 / 119.0 ms | 3.190 s | 6.569 s | 451 MB / 17 |
+
+`TINYASR_THREADS=4` stays the default: it had the lowest 1.0–2.0 s chunk
+latencies and lowest RSS; 6 threads won the two long mixed loops in this run
+but used more memory and threads. The 60 s and 120 s loops returned 360 and
+767 transcript characters (the pre-fix over-strict gating had dropped them to
+0 and 143).
+
+Headless dictation end-to-end run through the real `TranscriptionClient` and
+`DictationController` against the isolated server: 10.411 s real Persian
+fixture (`fa1` + 0.30 s silence + `fa1`), default background executor, real
+wall clock, fake inserter asserting every live/final update matched the
+controller text, 3 trials per preset. Legacy preset = interval 1.2 s, overlap
+0.2 s, 120 ms tick; current defaults = 0.8 s, 0.6 s, 60 ms tick:
+
+| Metric | Legacy 1.2/0.2 | Current 0.8/0.6 |
+|---|---|---|
+| Partial requests per trial | 8 | 12 |
+| Live updates per trial | 3 | 4 |
+| First text from start (median) | 1.165 s | 0.917 s |
+| Partial request latency (median / p95) | 63.1 / 86.1 ms | 69.2 / 101.0 ms |
+| Live chunk-end → insert (median / p95) | 126.6 / 205.7 ms | 165.7 / 376.6 ms |
+| Stop → final insert (median / p95) | 93.3 / 123.0 ms | 25.8 / 26.4 ms |
+| Final request (median / p95) | 93.1 / 122.7 ms | 25.6 / 26.2 ms |
+| Final chars per trial | 30 / 30 / 30 | 27 / 27 / 27 |
+
+The current preset shows text about 0.25 s sooner and finalizes about 3.6×
+faster; its chunk-end→insert metric is higher because shorter intervals send
+earlier chunks ending at earlier quiet dips and then wait for the next tick.
+All final app text matched the controller's final transcript across all 6
+runs.
+
+### Accuracy gating validation (owner-free fixtures)
+
+The final `dual_language.py` was compared with the previous commit on the 8
+owner-free pure-Persian fixtures, the mixed/English fixtures, 6 concatenated
+Persian+English combinations, and deterministic model-double scenarios:
+
+- 8 pure-Persian fixtures: 0 false Latin tokens and 0 replacements/gaps in
+  both versions; the gating did not regress clean Persian input.
+- Mixed/English fixtures: `mixed-fa-jfk.wav`, the 11 s clipped mixed fixture,
+  `en_deepseek` (`Deep Seek 4.1 …`) and `en_numbers` (`Version 4.1 … 2026.`)
+  produced identical output before/after; all 6 concatenated `fa1`+English
+  combinations were identical.
+- Deterministic model-double gating scenarios: 3/3 deliberate false positives
+  were rejected after the change (unsupported crop replacement, Persian-crop
+  gap, lone lowercase baseline fallback) versus 0/3 before; 3/3 genuine
+  English cases were preserved, including a gap technical token (`ADS`) that
+  the earlier code missed.
+
 ### Visual QA screenshots
 
 `dictation/artifacts/screenshots/` contains fresh renders produced on an
@@ -664,7 +736,10 @@ Each run of `scripts/install.sh` copies any existing installed
 restore the newest pair made by the same timestamp and restart:
 
 ```sh
-STAMP="$(ls -1t ~/.local/share/tinyasr/server.py.bak-* 2>/dev/null | head -n 1 | sed 's/.*\.bak-//')"
+STAMP="$(for f in ~/.local/share/tinyasr/server.py.bak-*; do
+  s="${f##*.bak-}"
+  test -f ~/.local/share/tinyasr/dual_language.py.bak-"$s" && printf '%s\n' "$s"
+done | sort | tail -n 1)"
 test -n "$STAMP"
 cp -p ~/.local/share/tinyasr/server.py.bak-"$STAMP" ~/.local/share/tinyasr/server.py
 cp -p ~/.local/share/tinyasr/dual_language.py.bak-"$STAMP" ~/.local/share/tinyasr/dual_language.py
@@ -673,7 +748,7 @@ curl -fsS http://127.0.0.1:18765/health
 ```
 
 Alternatively, if your clone has a previous commit or tag (this public repo
-currently has a single initial commit and no tags), check it out and re-run
+has no tags yet, so use an earlier commit hash), check it out and re-run
 `./scripts/install.sh`. To remove the server entirely:
 
 ```sh

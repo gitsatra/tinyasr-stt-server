@@ -153,10 +153,10 @@ class Daemon:
                 converter=None,
                 on_update=self._on_controller_update,
                 typing_mode=str(self.cfg.get("typing_mode", "incremental")),
-                partial_interval=float(self.cfg.get("partial_interval_sec", 1.2)),
+                partial_interval=float(self.cfg.get("partial_interval_sec", 0.8)),
                 min_partial_audio_sec=float(self.cfg.get("min_partial_audio_sec", 0.35)),
                 max_chunk_sec=float(self.cfg.get("partial_chunk_sec", 2.0)),
-                overlap_sec=float(self.cfg.get("partial_overlap_sec", 0.2)),
+                overlap_sec=float(self.cfg.get("partial_overlap_sec", 0.6)),
             )
             self.shortcut = ShortcutStateMachine(
                 mode=str(self.cfg.get("trigger_mode", "hold")),
@@ -510,11 +510,11 @@ class Daemon:
             self.inserter.restore_clipboard_enabled = bool(self.cfg.get("restore_clipboard", True))
         if self.controller is not None:
             self.controller.set_typing_mode(str(self.cfg.get("typing_mode", "incremental")))
-            self.controller.partial_interval = float(self.cfg.get("partial_interval_sec", 1.2))
+            self.controller.partial_interval = float(self.cfg.get("partial_interval_sec", 0.8))
             self.controller.min_partial_audio_sec = float(self.cfg.get("min_partial_audio_sec", 0.35))
             self.controller.max_chunk_sec = max(0.4, float(self.cfg.get("partial_chunk_sec", 2.0)))
             self.controller.overlap_sec = max(
-                0.0, min(float(self.cfg.get("partial_overlap_sec", 0.2)), self.controller.max_chunk_sec / 2)
+                0.0, min(float(self.cfg.get("partial_overlap_sec", 0.6)), self.controller.max_chunk_sec / 2)
             )
         self.shortcut.set_mode(str(self.cfg.get("trigger_mode", "hold")))
         self.shortcut.set_enabled(bool(self.cfg.get("shortcut_enabled", True)))
