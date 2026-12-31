@@ -267,6 +267,18 @@ HUD focus-safety/labels, keyboard parsing, and wave/inserter utilities.
   request/response plumbing only, not transcription accuracy.
 - Streaming/payload measurements and the isolated WAV-decode comparison are
   recorded in `../README.md` under **Streaming benchmark (synthetic audio)**.
+- The Orca 1.4.328 one-shot client findings, native-PCM fast-path timings and
+  the model-backed `scripts/perf_gate.py` budgets/golden-fixture checks are in
+  `../README.md` under **Orca 1.4.328 one-shot client and native-PCM speed fix
+  (synthetic audio)**. Model-free structural contracts live in
+  `../tests/test_perf_contract.py`; run the model-backed gate with the TinyASR
+  virtualenv Python:
+
+  ```sh
+  ~/.local/share/tinyasr/venv/bin/python scripts/perf_gate.py --require-models
+  ```
+
+  The gate uses its own free loopback port, never the live `18765` service.
 - No test injects live keyboard/mouse input, reads real `/dev/input` to
   simulate key presses, or automates the desktop.
 
@@ -311,7 +323,11 @@ Not verified by automation; please check on the real GNOME session:
   restores clipboard; with the optional overlay enabled, it never steals focus.
 - [ ] A long dictation (30 s+) finalizes promptly without growing uploads or
   thread count.
-- [ ] Orca mixed Persian/English request works via `127.0.0.1:18765`.
+- [ ] Orca 1.4.328 mixed Persian/English request works via `127.0.0.1:18765`;
+  verify real-speech stop-to-text latency/accuracy. The current Orca client
+  buffers the entire recording and sends one final headerless request, so
+  live preview is not provided by the server (this is client behavior, not a
+  dictation-app regression).
 - [ ] Tray icon/menu appears correctly in the live GNOME panel and no extra
   window appears by default; enabling **Show preview overlay (optional)**
   shows the overlay and disabling it hides it.

@@ -424,13 +424,26 @@ another language"**. The manual glossary UI and file are removed; existing
 ## Tests and verification
 
 Server tests are offline (fake model manager, no network, no live port
-required; 81 tests):
+required; 93 tests including the performance/accuracy structural contracts):
 
 ```sh
 ~/.local/share/tinyasr/venv/bin/python -m unittest \
   tests.test_dual_language tests.test_server tests.test_server_languages \
-  tests.test_server_growing -v
+  tests.test_server_growing tests.test_perf_contract -v
 ```
+
+The model-backed performance/accuracy gate starts its own isolated server on
+a free loopback port (never the live `18765` service), uses the committed
+synthetic fixtures in `tests/fixtures/`, and checks latency budgets, golden
+transcripts, RSS/threads and no retained temp audio:
+
+```sh
+~/.local/share/tinyasr/venv/bin/python scripts/perf_gate.py --require-models
+```
+
+Without `--require-models` it prints a clean `SKIP` (exit 0) when the TinyASR
+model files are absent; with the flag it exits 2. The gate needs the TinyASR
+virtualenv Python because it launches `server.py` with those dependencies.
 
 Dictation unit tests (153 tests, 5 opt-in integration tests skipped;
 no network, never contacts the live port 18765):
@@ -643,6 +656,73 @@ earlier chunks ending at earlier quiet dips and then wait for the next tick.
 All final app text matched the controller's final transcript across all 6
 runs.
 
+### Orca 1.4.328 one-shot client and native-PCM speed fix (synthetic audio)
+
+Measured on 2026-12-31 on isolated loopback servers (`TINYASR_OFFLINE=1`,
+`TINYASR_PRELOAD=1`, `TINYASR_THREADS=4`, real `fa` + `en-fa` models, synthetic
+owner-free `espeak` speech). The live `127.0.0.1:18765` service was never
+benchmarked and received no synthetic traffic.
+
+Two separate causes were found for the owner-visible slowdown:
+
+1. **Orca 1.4.328 buffers the whole recording in the client.** The new
+   OpenAI-compatible dictation client keeps the recording (max 600 s),
+   converts it to 16 kHz mono WAV at stop, and sends one multipart
+   `POST /audio/transcriptions` with `model`, `language=fa` and
+   `dictation.wav`. It sends no `X-Orca-Transcription-Phase` or
+   `X-Dictation-Session/Seq` headers and no `mix_english` field. The server
+   therefore handles it correctly as a single headerless final request:
+   there is **no live preview** and inference happens only at stop. This is
+   client-side behavior; changing Orca is out of scope for this repository.
+   The pre-fix live journal showed only such one-shot requests (0.23–3.10 s
+   for 6.5–76.4 s recordings), never growing partials from the new client.
+2. **Server-side redundant decode/crop work.** `dual_language.py` now converts
+   the recording's 16-bit PCM to float32 once and calls TinyASR's native
+   `_native.transcribe` entry point with the exact same 1024-sample frames
+   produced by the public PyAV path. This skips repeated FFmpeg/PyAV decodes
+   for the base, English, extra-language and verification-crop passes and
+   avoids temporary crop WAV files for native models. Non-native/test models
+   keep the public `transcribe(path)` fallback. Native output matched the
+   public path exactly on 81 piece/word comparisons across 27 fixtures
+   (`fa`, forced `en`, auto language): 0 differences.
+
+Isolated before/after benchmark (`dual_language.py` at base commit `43863d1`
+versus this change; same host, alternating runs):
+
+| Measurement | Before (`43863d1`) | After |
+|---|---|---|
+| Startup ready (preload `fa`+`en-fa`) | 1.302 s | 1.092 s |
+| 2 s dictation chunk, median / p95 (fresh sessions) | 105.5 / 136.0 ms | 77.6 / 101.8 ms |
+| Full one-shot 20 s mixed (`fa`+`en`) | 1.048 s | 0.743 s |
+| Full one-shot 20 s pure Persian | 0.925 s | 0.700 s |
+| Full one-shot 60 s pure Persian | 2.399 s | 1.665 s (variants 1.665–2.366 s) |
+| Full one-shot 60 s mixed | 2.612 s | 2.681 s (noise; mixed 60 s is inference-bound) |
+| Full one-shot 120 s mixed / pure | 4.453 / 4.623 s | 4.604 / 4.545 s (noise) |
+| Accuracy fixtures compared against `43863d1` | — | 19 fixtures, 0 transcript/gap/replacement differences |
+
+The old `0796aab` baseline had a separate crop-explosion problem on long
+Persian audio (for example 238 forced-English crop calls on a synthetic
+50-word case, versus one full English pass after gating). The new structural
+test in `tests/test_perf_contract.py` pins the auto-crop gating and the
+native-PCM contract without loading model weights.
+
+`scripts/perf_gate.py` is the durable model-backed guard. It checks:
+
+- startup preload (`fa`+`en-fa`, 4 threads) and that `/health` is ready;
+- first 2 s chunk and 8 fresh-session 2 s dictation chunks (median ≤ 0.18 s,
+  p95 ≤ 0.35 s; measured 0.0835 / 0.1002 s on the verified run);
+- full one-shot 20 s mixed/pure (best of 3 variants ≤ 1.15 s; measured
+  0.738 / 0.712 s) and 60 s pure/mixed (best of 3 ≤ 3.50 / 4.00 s; measured
+  2.415 / 1.770 s) — best-of-3 absorbs shared-host transient noise while
+  still catching persistent regressions;
+- exact golden transcripts for `tests/fixtures/perf_fa.wav` (Persian),
+  `perf_en.wav` (English) and `perf_mixed.wav` (Persian+English, ≥4 gaps);
+- RSS ≤ 900 MB, threads ≤ 32, and an empty server temp directory after the
+  run (no retained audio); the temp directory is removed on exit.
+
+All fixture audio is short, owner-free synthetic speech; long gate streams
+are built in memory and never written into the repository.
+
 ### Accuracy gating validation (owner-free fixtures)
 
 The final `dual_language.py` was compared with the previous commit on the 8
@@ -704,8 +784,11 @@ desktop. Please verify on the real GNOME Wayland session:
   focused editor without stealing focus, and Cancel restores the clipboard.
 - [ ] A long dictation (30 s+) finalizes promptly; no growing whole-buffer
   uploads or thread growth appear while listening.
-- [ ] Orca sends a mixed Persian/English request to `127.0.0.1:18765` and gets
-  usable text; no audio/transcript files are retained on disk.
+- [ ] Orca 1.4.328 sends a mixed Persian/English request to `127.0.0.1:18765`
+  and gets usable text; verify real-speech stop-to-text latency and accuracy.
+  Note: the current Orca client buffers the whole recording and sends one
+  final request, so no live preview is expected from the server; no
+  audio/transcript files are retained on disk.
 - [ ] Right-side tray menu appears correctly in the real GNOME panel and no
   extra window appears by default; enabling **Show preview overlay (optional)**
   in Settings shows the focus-safe overlay and disabling it hides it again.

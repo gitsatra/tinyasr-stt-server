@@ -51,8 +51,10 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import re
+import sys
 import time
 import wave
+from array import array
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -545,6 +547,104 @@ def _write_wav(path: Path, pcm: bytes) -> None:
         wav.writeframes(pcm)
 
 
+def _pcm_s16le_to_f32(pcm: bytes) -> bytes:
+    """Convert 16 kHz mono s16le PCM to the float32 bytes TinyASR consumes."""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    floats = array("f", samples)
+    for index in range(len(floats)):
+        floats[index] /= 32768.0
+    if sys.byteorder != "little":
+        floats.byteswap()
+    return floats.tobytes()
+
+
+class _NativeWord:
+    __slots__ = ("text", "start", "end", "join")
+
+    def __init__(self, values: tuple[Any, ...]) -> None:
+        self.text = str(values[0] or "")
+        self.start = float(values[1] or 0.0)
+        self.end = float(values[2] or 0.0)
+        self.join = bool(values[3]) if len(values) > 3 else False
+
+
+class _NativePiece:
+    __slots__ = ("language", "words")
+
+    def __init__(self, language: str, words: tuple[_NativeWord, ...]) -> None:
+        self.language = language
+        self.words = words
+
+
+class _NativeResult:
+    __slots__ = ("pieces", "words")
+
+    def __init__(self, pieces: tuple[_NativePiece, ...]) -> None:
+        self.pieces = pieces
+        self.words = tuple(word for piece in pieces for word in piece.words)
+
+
+def _is_native_model(model: Any) -> bool:
+    native = getattr(model, "_native", None)
+    return (
+        native is not None
+        and callable(getattr(native, "transcribe", None))
+        and callable(getattr(model, "_languages", None))
+    )
+
+
+def _native_transcribe(model: Any, f32_pcm: bytes, language: Any) -> _NativeResult:
+    """Run TinyASR's native entry point on already-decoded float32 PCM.
+
+    The public ``Model.transcribe(path)`` decodes the file through PyAV on
+    every call.  Dual passes and verification crops all start from the same
+    in-memory PCM, so decoding once (and skipping crop temp files) avoids
+    repeated FFmpeg work while producing the same pieces/words.  Fake models
+    in unit tests do not expose ``_native`` and keep the public path.
+    """
+    # TinyASR's public wrapper streams 1024-sample float32 frames decoded by
+    # PyAV; segment boundaries (and therefore punctuation/word joins) depend
+    # on those frames, so feed the identical 1024-sample framing.
+    chunk_bytes = 1024 * 4
+    chunks = (
+        f32_pcm[start : start + chunk_bytes]
+        for start in range(0, len(f32_pcm), chunk_bytes)
+    )
+    raw = model._native.transcribe(chunks, model._languages(language))
+    pieces: list[_NativePiece] = []
+    for entry in raw:
+        code = str(entry[0] or "")
+        words = tuple(_NativeWord(item) for item in (entry[1] or ()))
+        pieces.append(_NativePiece(code, words))
+    return _NativeResult(tuple(pieces))
+
+
+def _transcribe_model(
+    model: Any, path: Path, language: Any, f32_pcm: bytes | None
+) -> Any:
+    if f32_pcm is not None and _is_native_model(model):
+        try:
+            return _native_transcribe(model, f32_pcm, language)
+        except Exception:
+            pass
+    return model.transcribe(path, language=language)
+
+
+def _transcribe_pcm(
+    model: Any, tmp_path: Path, pcm: bytes, language: Any
+) -> Any:
+    if pcm and _is_native_model(model):
+        try:
+            return _native_transcribe(model, _pcm_s16le_to_f32(pcm), language)
+        except Exception:
+            pass
+    _write_wav(tmp_path, pcm)
+    return model.transcribe(tmp_path, language=language)
+
+
 def _as_dual_words(result: Any, source: str = "baseline") -> list[DualWord]:
     words: list[DualWord] = []
     for raw in getattr(result, "words", ()) or ():
@@ -691,14 +791,55 @@ class DualTranscriber:
         )
         enfa_available = enfa_model is not None and base_lang != "en"
 
+        pcm: bytes | None = None
+        f32_pcm: bytes | None = None
+        total = 0.0
+        pcm_checked = False
+        f32_checked = False
+        en_words: list[DualWord] = []
+
+        def _ensure_pcm() -> bytes | None:
+            nonlocal pcm, total, pcm_checked
+            if not pcm_checked:
+                pcm_checked = True
+                try:
+                    pcm = _load_pcm(path)
+                    total = len(pcm) / BYTES_PER_SECOND
+                except Exception:
+                    pcm = None
+                    total = max((w.end for w in en_words), default=0.0)
+            return pcm
+
+        def _ensure_f32() -> bytes | None:
+            nonlocal f32_pcm, f32_checked
+            if not f32_checked:
+                f32_checked = True
+                raw = _ensure_pcm()
+                if raw:
+                    try:
+                        f32_pcm = _pcm_s16le_to_f32(raw)
+                    except Exception:
+                        f32_pcm = None
+            return f32_pcm
+
+        native_base = _is_native_model(fa_model)
+        native_en = enfa_available and _is_native_model(enfa_model)
+        native_f32 = _ensure_f32() if (native_base or native_en) else None
+
         def _base_pass() -> Any:
-            return fa_model.transcribe(path, language=base_language_arg)
+            return _transcribe_model(
+                fa_model,
+                path,
+                base_language_arg,
+                native_f32 if native_base else None,
+            )
 
         def _en_pass() -> list[DualWord]:
-            result = enfa_model.transcribe(path, language=["en"])
+            result = _transcribe_model(
+                enfa_model, path, ["en"], native_f32 if native_en else None
+            )
             return _as_dual_words(result, "base:en")
 
-        en_words: list[DualWord] = []
         enfa_ok = enfa_model is not None
         enfa_exc: Exception | None = None
         # The two packs are independent model instances; TinyASR releases the
@@ -743,7 +884,12 @@ class DualTranscriber:
             if not extra_lang or extra_lang == base_lang or extra_lang == "en":
                 continue
             try:
-                extra_result = extra_model.transcribe(path, language=[extra_lang])
+                extra_result = _transcribe_model(
+                    extra_model,
+                    path,
+                    [extra_lang],
+                    _ensure_f32() if _is_native_model(extra_model) else None,
+                )
                 extra_words.extend(
                     _as_dual_words(extra_result, f"extra:{extra_lang}")
                 )
@@ -754,22 +900,6 @@ class DualTranscriber:
         # Backward-compatible aliases for existing verbose_json/log consumers.
         passes["fa_chars"] = passes["base_chars"]
         passes["enfa_en_words"] = passes["english_words"]
-
-        pcm: bytes | None = None
-        total = 0.0
-        pcm_checked = False
-
-        def _ensure_pcm() -> bytes | None:
-            nonlocal pcm, total, pcm_checked
-            if not pcm_checked:
-                pcm_checked = True
-                try:
-                    pcm = _load_pcm(path)
-                    total = len(pcm) / BYTES_PER_SECOND
-                except Exception:
-                    pcm = None
-                    total = max((w.end for w in en_words), default=0.0)
-            return pcm
 
         baseline_source = base_source
         if fa_words:
@@ -964,8 +1094,7 @@ class DualTranscriber:
         if not raw:
             return False
         try:
-            _write_wav(tmp_path, raw)
-            result = en_model.transcribe(tmp_path, language=None)
+            result = _transcribe_pcm(en_model, tmp_path, raw, None)
         except Exception:
             return False
         auto_words = self._absolute(
@@ -1004,8 +1133,7 @@ class DualTranscriber:
         if not raw:
             return False
         try:
-            _write_wav(tmp_path, raw)
-            result = en_model.transcribe(tmp_path, language=None)
+            result = _transcribe_pcm(en_model, tmp_path, raw, None)
         except Exception:
             return False
         auto_words = self._absolute(
@@ -1158,16 +1286,14 @@ class DualTranscriber:
         return raw, a, b
 
     def _transcribe_crop(self, en_model: Any, tmp_path: Path, pcm: bytes) -> list[DualWord]:
-        _write_wav(tmp_path, pcm)
-        res = en_model.transcribe(tmp_path, language=["en"])
+        res = _transcribe_pcm(en_model, tmp_path, pcm, ["en"])
         return _as_dual_words(res, "crop-en")
 
     def _transcribe_crop_auto(
         self, en_model: Any, tmp_path: Path, pcm: bytes
     ) -> list[DualWord]:
         """Auto-language crop check: Persian crops are not forced to English."""
-        _write_wav(tmp_path, pcm)
-        res = en_model.transcribe(tmp_path, language=None)
+        res = _transcribe_pcm(en_model, tmp_path, pcm, None)
         return _as_auto_en_words(res, "crop-en")
 
     def _try_word(
