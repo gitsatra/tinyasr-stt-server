@@ -118,7 +118,8 @@ class StartupAndStreamingDefaultsTests(unittest.TestCase):
             "'threads': server.INFER_THREADS, "
             "'max_loaded': server.MAX_LOADED_MODELS, "
             "'port': server.PORT, "
-            "'default_pack': server.DEFAULT_PACK"
+            "'default_pack': server.DEFAULT_PACK, "
+            "'keep_alive': server.KEEP_ALIVE_TIMEOUT_SEC"
             "}))"
         )
         proc = subprocess.run(
@@ -142,6 +143,9 @@ class StartupAndStreamingDefaultsTests(unittest.TestCase):
         self.assertEqual(defaults["max_loaded"], 2)
         self.assertEqual(defaults["port"], 18765)
         self.assertEqual(defaults["default_pack"], "fa")
+        self.assertGreaterEqual(
+            defaults["keep_alive"], 60.0, "HTTP keep-alive must outlast client pauses"
+        )
 
     def test_dictation_streaming_defaults_remain_current(self):
         cfg = _load_module(
@@ -342,7 +346,19 @@ class PerfGateArtifactsTests(unittest.TestCase):
         gate = _load_module("_perf_gate_probe", script)
         self.assertEqual(gate.LIVE_PORT, 18765)
         self.assertIn("2s_chunk_median_sec", gate.THRESHOLDS)
+        self.assertIn("mixed_10s_best_sec", gate.THRESHOLDS)
+        self.assertIn("pure_10s_best_sec", gate.THRESHOLDS)
         self.assertIn("mixed_20s_best_sec", gate.THRESHOLDS)
+        self.assertIn("mixed_30s_best_sec", gate.THRESHOLDS)
+        self.assertIn("pure_30s_best_sec", gate.THRESHOLDS)
+        self.assertIn("mixed_60s_best_sec", gate.THRESHOLDS)
+        self.assertIn("pure_60s_best_sec", gate.THRESHOLDS)
+        self.assertIn("cold_10s_mixed_first_sec", gate.THRESHOLDS)
+        self.assertIn("preloaded_10s_mixed_sec", gate.THRESHOLDS)
+        self.assertIn("concurrent_pair_10s_max_sec", gate.THRESHOLDS)
+        self.assertGreaterEqual(
+            gate.THRESHOLDS["mixed_60s_best_sec"], 3.0
+        )
         port = gate.pick_free_port()
         self.assertIsInstance(port, int)
         self.assertGreater(port, 0)

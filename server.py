@@ -323,6 +323,11 @@ PRELOAD_ENABLED = os.environ.get("TINYASR_PRELOAD", "1").strip().lower() not in 
     "no",
 }
 
+# Uvicorn's default idle keep-alive timeout is 5 s. Dictation clients reuse an
+# HTTP/1.1 connection after a pause or a slow shared-host request, so a 5 s
+# close shows up as a broken pipe/reset on the next request.
+KEEP_ALIVE_TIMEOUT_SEC = 75.0
+
 
 def preload_pack_ids() -> list[str]:
     """Packs loaded at startup: default base pack plus its English merger pack."""
@@ -1770,4 +1775,10 @@ if __name__ == "__main__":
             f"in {time.monotonic() - _preload_started:.2f}s\n"
         )
         sys.stderr.flush()
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+    uvicorn.run(
+        app,
+        host=HOST,
+        port=PORT,
+        log_level="warning",
+        timeout_keep_alive=KEEP_ALIVE_TIMEOUT_SEC,
+    )

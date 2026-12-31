@@ -706,22 +706,70 @@ Persian audio (for example 238 forced-English crop calls on a synthetic
 test in `tests/test_perf_contract.py` pins the auto-crop gating and the
 native-PCM contract without loading model weights.
 
-`scripts/perf_gate.py` is the durable model-backed guard. It checks:
+`scripts/perf_gate.py` is the durable model-backed guard (21 checks). It checks:
 
 - startup preload (`fa`+`en-fa`, 4 threads) and that `/health` is ready;
 - first 2 s chunk and 8 fresh-session 2 s dictation chunks (median ≤ 0.18 s,
-  p95 ≤ 0.35 s; measured 0.0835 / 0.1002 s on the verified run);
-- full one-shot 20 s mixed/pure (best of 3 variants ≤ 1.15 s; measured
-  0.738 / 0.712 s) and 60 s pure/mixed (best of 3 ≤ 3.50 / 4.00 s; measured
-  2.415 / 1.770 s) — best-of-3 absorbs shared-host transient noise while
-  still catching persistent regressions;
+  p95 ≤ 0.35 s; measured 0.0824 / 0.1071 s on the verified run);
+- full one-shot 10 s mixed/pure (fresh sessions, best of 3 ≤ 1.00 / 0.90 s;
+  measured 0.476 / 0.341 s), 20 s mixed/pure (≤ 1.05 s each; measured
+  0.761 / 0.707 s), 30 s mixed/pure (≤ 2.10 s each; measured 1.065 / 0.890 s)
+  and 60 s mixed/pure (≤ 3.60 / 3.40 s; measured 2.189 / 2.481 s) — best-of-3
+  absorbs shared-host transient noise while still catching regressions;
+- two concurrent 10 s requests (mixed + pure) both return correct text and
+  finish within 2.80 s total (measured 0.916 s total);
+- a second, non-preloaded server starts healthy in ≤ 6.00 s (measured
+  0.312 s) and its first 10 s mixed request including lazy model load takes
+  ≤ 4.00 s (measured 1.301 s), while the following preloaded request takes
+  ≤ 1.00 s (measured 0.527 s);
 - exact golden transcripts for `tests/fixtures/perf_fa.wav` (Persian),
   `perf_en.wav` (English) and `perf_mixed.wav` (Persian+English, ≥4 gaps);
 - RSS ≤ 900 MB, threads ≤ 32, and an empty server temp directory after the
-  run (no retained audio); the temp directory is removed on exit.
+  run (measured 446 MB and 9 threads; no retained audio); the temp
+  directories are removed on exit.
 
 All fixture audio is short, owner-free synthetic speech; long gate streams
 are built in memory and never written into the repository.
+
+### Voice plugin capture and server keep-alive fixes (2026-12-31)
+
+Owner-visible failures were fixed in the OpenCode voice plugin
+(`~/.config/opencode/voice-plugin/opencode-voice-persian/`, outside this
+repository; pre-edit backups end in `.bak-20261231-092657`) and in this server:
+
+1. **Recording startup/wait**: the PulseAudio path spawned `sox`, whose
+   PulseAudio backend took 2.5–3 s to produce its first bytes (a 0–44 byte WAV
+   on quick presses). `lib/stt.js` now records with `parec` into memory
+   (16 kHz mono s16le, 20 ms latency), builds the WAV header on stop, and
+   unlinks the temporary WAV in the pipeline/cancel `finally`. A quick press
+   now has usable audio immediately (44,800 bytes in 1.5 s headless), and no
+   audio remains in `/tmp`.
+2. **Cut-off/overlapping recordings**: a broad
+   `pkill -9 -f 'sox.*opencode-stt'` could kill unrelated captures. It was
+   removed; stop/cancel only signals the tracked child PID and discards its
+   PCM. Server-side VAD handles silence, so capture-side silence trimming is
+   off by default.
+3. **Hanging normalization**: LLM normalization had no request timeout and
+   retried on timeout; with the configured remote endpoint whose
+   `OPENCODE_API_KEY` is unset, every dictation waited or warned. The client
+   now fails fast (5 s timeout, 1 retry, no retry on timeout/abort), skips
+   normalization silently when the endpoint/key is unavailable, and falls back
+   to the raw transcript on error. Warnings/errors append to
+   `~/.local/state/opencode-voice/debug.log` without transcript or audio.
+4. **Server disconnects**: uvicorn closed idle HTTP keep-alive connections
+   after its default 5 s. A live probe reproduced a `BrokenPipeError` on the
+   next request after 6.2 s idle. `server.py` now sets
+   `KEEP_ALIVE_TIMEOUT_SEC = 75.0` and passes `timeout_keep_alive` to
+   `uvicorn.run`; the same 6.2 s idle probe returns HTTP 200 on the second
+   request, and `tests/test_perf_contract.py` pins the timeout at ≥ 60 s.
+
+Plugin verification: `node --check` passes; a deterministic harness with a
+fake `parec` streaming the committed Persian fixture through the real plugin
+and live server delivered `سلام، حال شما که تو نه، امروز نه ماه` with
+`complete.available() == false`, no normalization attempt, and no leftover
+WAV. Real microphone capture in the OpenCode host and the host's GUI plugin
+loading remain owner/parallel-worker checks; a host restart was not performed
+in this worker.
 
 ### Accuracy gating validation (owner-free fixtures)
 
